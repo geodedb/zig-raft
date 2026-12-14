@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-14
+
+### Changed
+
+- Converge WAL on v0.1.28 and OTel on v0.1.31 for SONNY-6477.
+
 ## [0.2.7] - 2026-11-17
 
 ### Changed
