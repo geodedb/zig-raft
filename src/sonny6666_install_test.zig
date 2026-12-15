@@ -170,7 +170,10 @@ const LockedFollower = struct {
         var t0 = nowNs();
         try self.node.step(1, msg);
         const rd = try self.node.ready();
-        _ = self.record(t0);
+        const step_held = self.record(t0);
+        if (step_held >= LOCK_BUDGET_NS) {
+            std.debug.print("SONNY-6666: step/ready exceeded lock budget: {d} us, message {s}, section {d}\n", .{ step_held / 1000, @tagName(msg), self.sections });
+        }
 
         if (rd.staged_snapshot) |staged| {
             // Unlocked: sync the staged snapshot.
@@ -183,6 +186,9 @@ const LockedFollower = struct {
         try self.node.advancePersist();
         try self.node.advanceApply();
         const held = self.record(t0);
+        if (held >= COMMIT_BUDGET_NS) {
+            std.debug.print("SONNY-6666: advance exceeded commit budget: {d} us, staged {}, section {d}\n", .{ held / 1000, rd.staged_snapshot != null, self.sections });
+        }
         if (rd.staged_snapshot != null) self.longest_commit = @max(self.longest_commit, held);
     }
 };
