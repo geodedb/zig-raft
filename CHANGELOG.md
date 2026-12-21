@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-21
+
+### Changed
+
+- Align thread-pool v0.2.12, wal v0.1.29, otel v0.1.32 for Geode (SONNY-6477). Report the slow phase on a snapshot lock budget failure.
+
 ## [0.2.8] - 2026-12-14
 
 ### Changed
