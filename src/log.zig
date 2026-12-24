@@ -219,6 +219,9 @@ pub const RaftLog = struct {
             return last_new_index;
         }
 
+        // A committed entry never changes; replacing it would lose it.
+        if (conflict_idx <= self.committed) return error.CommittedEntryConflict;
+
         // Truncate from conflict point forward.
         try self.truncateUnstable(conflict_idx);
 

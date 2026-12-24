@@ -1282,6 +1282,9 @@ pub const RaftNode = struct {
         if (msg.term < self.current_term) return;
 
         if (msg.success) {
+            // It cannot hold entries this leader does not have; believing it
+            // would leave the peer without a sendable next index.
+            if (msg.match_index > self.log.lastIndex()) return;
             _ = progress.maybeUpdate(msg.match_index);
             self.maybeCommit();
         } else {
