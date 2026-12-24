@@ -211,6 +211,8 @@ pub const StagedSnapshot = struct {
     finished: bool = false,
     /// Data (and the storage's copy of the metadata) are durable.
     synced: bool = false,
+    /// Syncing the data failed; it is never committed (SONNY-8470).
+    sync_failed: bool = false,
     /// The storage that staged it (null: the generic fallback). A staged
     /// snapshot commits only on the storage that staged it.
     owner: ?*anyopaque,
@@ -435,12 +437,6 @@ pub const InMemoryStorage = struct {
     }
 
     pub fn saveSnapshotImpl(self: *InMemoryStorage, snap: rpc.Snapshot) anyerror!void {
-        // Free previous snapshot data if present (SEC-0095).
-        if (self.snapshot_data) |old| {
-            if (old.data.len > 0) self.allocator.free(old.data);
-            if (old.metadata.config.voters.len > 0) self.allocator.free(old.metadata.config.voters);
-            if (old.metadata.config.voters_outgoing.len > 0) self.allocator.free(old.metadata.config.voters_outgoing);
-        }
         // Duplicate snapshot data and config slices so deinit can free them (SEC-0095).
         const data_copy = if (snap.data.len > 0)
             try self.allocator.dupe(u8, snap.data)
@@ -456,6 +452,9 @@ pub const InMemoryStorage = struct {
             try self.allocator.dupe(u64, snap.metadata.config.voters_outgoing)
         else
             snap.metadata.config.voters_outgoing;
+        // Free previous snapshot data if present (SEC-0095), now that
+        // nothing can fail any more.
+        if (self.snapshot_data) |old| freeSnapshot(self.allocator, old);
         if (snap.metadata.index > self.snapshot_index) {
             self.discardCoveredBy(snap.metadata.index, snap.metadata.term);
         }

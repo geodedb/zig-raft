@@ -88,6 +88,9 @@ pub const FileStorage = struct {
     crash_at: CrashPoint = .none,
     /// Directory syncs done, for tests.
     dir_syncs: u64 = 0,
+    /// A snapshot commit passed its commit point (the metadata rename) but
+    /// is not complete: `finishCommit` does the rest (SONNY-8470).
+    unfinished_commit: ?struct { drops_entries: bool } = null,
 
     pub const DirectoryAlreadyLocked = error.WouldBlock;
 
@@ -161,10 +164,18 @@ pub const FileStorage = struct {
         dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), "hard_state.tmp") catch {};
 
         // Recover hard state.
-        fs.hard_state = fs.readHardStateFile() catch state.HardState.initial;
+        // A damaged or unreadable file is an error: starting without the
+        // term and vote it holds could vote twice in a term (SONNY-8470).
+        fs.hard_state = fs.readHardStateFile() catch |err| switch (err) {
+            error.FileNotFound => state.HardState.initial,
+            else => return err,
+        };
 
         // Recover snapshot metadata.
-        const snap_meta = fs.readSnapshotMeta() catch null;
+        const snap_meta: ?SnapshotMeta = fs.readSnapshotMeta() catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
         if (snap_meta) |meta| {
             var m = meta;
             defer m.freeConfig(allocator);
@@ -234,6 +245,10 @@ pub const FileStorage = struct {
     // ========================================================================
 
     pub fn saveHardStateImpl(self: *FileStorage, hs: state.HardState) !void {
+        // The file has no other way to say "no vote" (SONNY-8470).
+        if (hs.voted_for == VOTED_FOR_NONE) return error.InvalidHardState;
+        try self.finishCommit();
+
         var buf: [20]u8 = undefined;
         std.mem.writeInt(u64, buf[0..8], hs.current_term, .little);
         std.mem.writeInt(u64, buf[8..16], hs.voted_for orelse VOTED_FOR_NONE, .little);
@@ -243,13 +258,12 @@ pub const FileStorage = struct {
         std.mem.writeInt(u32, buf[16..20], crc, .little);
 
         var tmp = try self.dir.createFile(std.Io.Threaded.global_single_threaded.io(), "hard_state.tmp", .{});
-        errdefer {
-            tmp.close(std.Io.Threaded.global_single_threaded.io());
-            self.dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), "hard_state.tmp") catch {};
+        errdefer self.dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), "hard_state.tmp") catch {};
+        {
+            defer tmp.close(std.Io.Threaded.global_single_threaded.io());
+            try tmp.writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), &buf);
+            try tmp.sync(std.Io.Threaded.global_single_threaded.io());
         }
-        try tmp.writeStreamingAll(std.Io.Threaded.global_single_threaded.io(), &buf);
-        try tmp.sync(std.Io.Threaded.global_single_threaded.io());
-        tmp.close(std.Io.Threaded.global_single_threaded.io());
 
         try self.dir.rename("hard_state.tmp", self.dir, "hard_state", std.Io.Threaded.global_single_threaded.io());
         try self.syncDir();
@@ -260,6 +274,7 @@ pub const FileStorage = struct {
         if (ents.len == 0) return;
 
         const first_new_index = ents[0].index;
+        try self.finishCommit();
 
         // Handle truncation: if appending entries that overlap with existing,
         // truncate the WAL and index from the conflict point.
@@ -270,6 +285,17 @@ pub const FileStorage = struct {
             self.wal_log = try self.openWal();
         }
 
+        // Records the index does not know are left from an append that
+        // failed after writing them, or from a log a snapshot replaced. They
+        // go before anything is written after them (SONNY-8470).
+        const stored_last = if (self.index.items.len == 0) 0 else self.index.items[self.index.items.len - 1].raft_index;
+        if (self.wal_log.?.currentLsn() > stored_last) {
+            self.wal_log.?.truncateAfter(stored_last) catch |err| {
+                self.closeWal();
+                return mapWalError(err);
+            };
+        }
+
         // Pre-reserve index capacity.
         self.index.ensureTotalCapacity(self.allocator, self.index.items.len + ents.len) catch |err| {
             return err;
@@ -277,6 +303,7 @@ pub const FileStorage = struct {
 
         // Serialize entries as WAL payloads: [term:u64 LE][kind:u8][data]
         const payloads = try self.allocator.alloc([]const u8, ents.len);
+        @memset(payloads, &.{});
         defer {
             for (payloads) |p| {
                 if (p.len > 0) self.allocator.free(p);
@@ -300,7 +327,11 @@ pub const FileStorage = struct {
         }
 
         // Append to WAL using entry indices as LSNs.
+        // After a failed write or sync neither the write position nor the
+        // records written can be trusted: close the log, so that the retry
+        // opens it again, drops them and writes them anew (SONNY-8470).
         _ = self.wal_log.?.appendBatchWithLsns(lsns, payloads) catch |err| {
+            self.closeWal();
             return err;
         };
 
@@ -322,7 +353,11 @@ pub const FileStorage = struct {
         const start_pos = self.findIndexPos(lo) orelse return stg.StorageError.Unavailable;
         const end_pos = self.findIndexPos(hi - 1) orelse return stg.StorageError.Unavailable;
         const count = end_pos - start_pos + 1;
+        // The log has a gap: never hand out a range with entries missing.
+        if (count != hi - lo) return stg.StorageError.Unavailable;
 
+        // Closed by a failed append.
+        if (self.wal_log == null) self.wal_log = try self.openWal();
         const result = try self.allocator.alloc(rpc.Entry, count);
         var read_count: usize = 0;
         errdefer {
@@ -438,11 +473,17 @@ pub const FileStorage = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         if (!staged.finished) return error.StagedSnapshotUnfinished;
         if (staged.synced) return;
+        if (staged.sync_failed) return error.StagedSnapshotSyncFailed;
         if (staged.file) |f| {
-            if (builtin.is_test and self.crash_at == .staged_sync) return error.InputOutput;
-            try f.sync(io);
+            // A failed sync is final: the next one of the same file can
+            // succeed although the data was lost (SONNY-8470).
+            const synced: anyerror!void = if (builtin.is_test and self.crash_at == .staged_sync) error.InputOutput else f.sync(io);
             f.close(io);
             staged.file = null;
+            synced catch |err| {
+                staged.sync_failed = true;
+                return err;
+            };
         }
         var meta_buf: StageName = undefined;
         try self.writeSnapshotMetaFile(stageFile(&meta_buf, staged.payload, ".meta"), staged.metadata.index, staged.metadata.term, staged.digest, staged.metadata.config);
@@ -465,7 +506,7 @@ pub const FileStorage = struct {
         // The consumer did not sync it off the lock: do it here.
         if (!staged.synced) try self.syncStagedSnapshot(staged);
 
-        const prev_snapshot_index = self.snapshot_index;
+        try self.finishCommit();
         const cfg = staged.metadata.config;
         // Set at the commit point (and by a simulated crash): from there on
         // nothing is undone.
@@ -501,6 +542,7 @@ pub const FileStorage = struct {
         // Committed.
         keep = true;
         staged.committed = true;
+        self.unfinished_commit = .{ .drops_entries = staged.metadata.index > self.snapshot_index };
         self.snapshot_index = staged.metadata.index;
         self.snapshot_term = staged.metadata.term;
         self.snapshot_data_digest = staged.digest;
@@ -510,14 +552,23 @@ pub const FileStorage = struct {
         self.snapshot_config_voters_outgoing = new_outgoing;
         self.snapshot_config_is_joint = cfg.is_joint;
         if (builtin.is_test and self.crash_at == .after_meta_rename) return error.SimulatedCrash;
+        try self.finishCommit();
+    }
 
-        try self.dir.rename(&commit_name, self.dir, "snapshot.data", io);
+    /// The steps of a commit after its commit point: move the data into
+    /// place, make both renames durable and drop the entries covered. Until
+    /// they succeed every later write tries them again first (SONNY-8470).
+    fn finishCommit(self: *FileStorage) !void {
+        const unfinished = self.unfinished_commit orelse return;
+        const name = commitName(self.snapshot_data_digest);
+        self.dir.rename(&name, self.dir, "snapshot.data", std.Io.Threaded.global_single_threaded.io()) catch |err| switch (err) {
+            error.FileNotFound => {}, // moved by an earlier try
+            else => return err,
+        };
         if (builtin.is_test and self.crash_at == .after_data_rename) return error.SimulatedCrash;
         try self.syncDir();
-
-        if (staged.metadata.index > prev_snapshot_index) {
-            try self.discardCoveredBy(staged.metadata.index, staged.metadata.term);
-        }
+        if (unfinished.drops_entries) try self.discardCoveredBy(self.snapshot_index, self.snapshot_term);
+        self.unfinished_commit = null;
     }
 
     /// Delete an uncommitted staged snapshot's file and free it. Safe
@@ -584,6 +635,8 @@ pub const FileStorage = struct {
     /// tail. A compaction the WAL refuses is logged: recovery skips records
     /// at or below the snapshot.
     fn discardCoveredBy(self: *FileStorage, snap_index: u64, snap_term: u64) !void {
+        // Nothing at or below it: covered entries were dropped before.
+        if (self.index.items.len > 0 and self.index.items[0].raft_index == snap_index +| 1) return;
         if (self.findIndexPos(snap_index)) |pos| {
             const items = self.index.items;
             if (items[pos].term == snap_term and pos + 1 < items.len) {
@@ -618,6 +671,10 @@ pub const FileStorage = struct {
             if (err == error.FileNotFound) return null;
             return err;
         };
+        self.finishCommit() catch |err| {
+            meta.freeConfig(self.allocator);
+            return err;
+        };
         // A commit that failed after its commit point (SONNY-6653).
         if (meta.data_digest) |d| self.rollForwardCommit(d) catch |err| {
             meta.freeConfig(self.allocator);
@@ -625,7 +682,14 @@ pub const FileStorage = struct {
         };
 
         const data_file = self.dir.openFile(std.Io.Threaded.global_single_threaded.io(), "snapshot.data", .{}) catch |err| {
-            if (err == error.FileNotFound) {
+            if (err != error.FileNotFound) {
+                meta.freeConfig(self.allocator);
+                return err;
+            }
+            if (meta.namesData()) {
+                meta.freeConfig(self.allocator);
+                return stg.StorageError.Unavailable;
+            } else {
                 self.dir.rename("snapshot.data.tmp", self.dir, "snapshot.data", std.Io.Threaded.global_single_threaded.io()) catch {
                     meta.freeConfig(self.allocator);
                     return null;
@@ -637,8 +701,6 @@ pub const FileStorage = struct {
                 };
                 return self.finishLoadSnapshot(meta, recovered);
             }
-            meta.freeConfig(self.allocator);
-            return null;
         };
 
         return self.finishLoadSnapshot(meta, data_file);
@@ -651,6 +713,7 @@ pub const FileStorage = struct {
     /// + `streamSnapshot`), not here.
     pub fn loadSnapshotMetadataImpl(self: *FileStorage) !?rpc.SnapshotMetadata {
         const io = std.Io.Threaded.global_single_threaded.io();
+        try self.finishCommit();
         var meta = self.readSnapshotMeta() catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
@@ -658,7 +721,7 @@ pub const FileStorage = struct {
         defer meta.freeConfig(self.allocator);
         if (meta.data_digest) |d| try self.rollForwardCommit(d);
         self.dir.access(io, "snapshot.data", .{}) catch |err| switch (err) {
-            error.FileNotFound => return null,
+            error.FileNotFound => return if (meta.namesData()) stg.StorageError.Unavailable else null,
             else => return err,
         };
         const cfg = meta.config orelse rpc.ClusterConfig{ .voters = &.{}, .voters_outgoing = &.{}, .is_joint = false };
@@ -950,6 +1013,14 @@ pub const FileStorage = struct {
         config_voters_buf: ?[]u64 = null,
         config_voters_outgoing_buf: ?[]u64 = null,
 
+        /// The metadata was written with snapshot data, so its absence is
+        /// damage. Not so for the oldest format, and for a log compacted
+        /// without a snapshot (a zero digest).
+        fn namesData(self: *const SnapshotMeta) bool {
+            const digest = self.data_digest orelse return false;
+            return !std.mem.allEqual(u8, &digest, 0);
+        }
+
         fn freeConfig(self: *SnapshotMeta, allocator: std.mem.Allocator) void {
             if (self.config_voters_buf) |v| allocator.free(v);
             if (self.config_voters_outgoing_buf) |v| allocator.free(v);
@@ -1004,7 +1075,7 @@ pub const FileStorage = struct {
             var digest: [32]u8 = undefined;
             @memcpy(&digest, buf[16..48]);
             const config_len = std.mem.readInt(u32, buf[48..52], .little);
-            if (52 + config_len + 4 != size) return error.InvalidSnapshotMeta;
+            if (@as(u64, config_len) + 56 != size) return error.InvalidSnapshotMeta;
 
             const config_data = buf[52..][0..config_len];
             const cfg = try mem.MembershipState.deserializeConfig(self.allocator, config_data);
@@ -1025,8 +1096,9 @@ pub const FileStorage = struct {
     /// Open WAL and rebuild in-memory index by iterating all records.
     fn recoverWal(self: *FileStorage) !void {
         // Check if WAL file exists.
-        self.dir.access(std.Io.Threaded.global_single_threaded.io(), "entries.wal", .{}) catch {
-            return; // No WAL yet.
+        self.dir.access(std.Io.Threaded.global_single_threaded.io(), "entries.wal", .{}) catch |err| switch (err) {
+            error.FileNotFound => return, // No WAL yet.
+            else => return err,
         };
 
         self.wal_log = try self.openWal();
@@ -1041,11 +1113,15 @@ pub const FileStorage = struct {
             var wal_entry = &entry_opt.?;
             defer wal_entry.deinit();
 
-            if (wal_entry.payload.len < PAYLOAD_HEADER_SIZE) continue;
+            if (wal_entry.payload.len < PAYLOAD_HEADER_SIZE) return stg.StorageError.LogCorrupted;
+            const term = std.mem.readInt(u64, wal_entry.payload[0..8], .little);
+            // The log conflicts with the snapshot, whose commit stopped
+            // before it dropped the log: nothing in it counts
+            // (`discardCoveredBy`, SONNY-8470).
+            if (wal_entry.lsn == self.snapshot_index and term != self.snapshot_term) return;
             // Covered by the snapshot: left behind by a refused compaction.
             if (wal_entry.lsn <= self.snapshot_index) continue;
 
-            const term = std.mem.readInt(u64, wal_entry.payload[0..8], .little);
             const data_len: u32 = @intCast(wal_entry.payload.len - PAYLOAD_HEADER_SIZE);
 
             try self.index.append(self.allocator, .{
@@ -1060,12 +1136,22 @@ pub const FileStorage = struct {
     /// safely truncate, leaving the file untouched; that surfaces as a
     /// StorageError (SONNY-6622). Only a torn tail is truncated.
     fn openWal(self: *FileStorage) !wal_mod.WriteAheadLog {
-        return wal_mod.WriteAheadLog.init(self.allocator, self.dir, "entries.wal", .{}) catch |err| {
+        var w = wal_mod.WriteAheadLog.init(self.allocator, self.dir, "entries.wal", .{}) catch |err| {
             if (isWalRefusal(err)) {
                 std.log.warn("raft: FileStorage: refused to open entries.wal: {s}; the file was not modified", .{@errorName(err)});
             }
             return mapWalError(err);
         };
+        errdefer w.deinit();
+        // It may have just been created: entries in it are only durable if
+        // its name is (SONNY-8470).
+        try self.syncDir();
+        return w;
+    }
+
+    fn closeWal(self: *FileStorage) void {
+        if (self.wal_log) |*w| w.deinit();
+        self.wal_log = null;
     }
 
     fn findIndexPos(self: *FileStorage, raft_index: u64) ?usize {
@@ -1099,7 +1185,10 @@ pub const FileStorage = struct {
             // valid records after it. Refuse unless every record it keeps is
             // readable (SONNY-6611).
             if (after_lsn > 0) try verifyReadableThrough(w, after_lsn);
-            w.truncateAfter(after_lsn) catch |err| return mapWalError(err);
+            w.truncateAfter(after_lsn) catch |err| {
+                self.closeWal();
+                return mapWalError(err);
+            };
         }
 
         // Truncate the in-memory index only once the WAL matches it.

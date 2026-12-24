@@ -184,6 +184,10 @@ pub const RaftNode = struct {
     /// The last entry advancePersist wrote, for advanceApply's stableTo
     /// (SONNY-6666).
     persisted_through: ?struct { index: u64, term: u64 } = null,
+    /// The hard state advancePersist found or made durable, for
+    /// advanceApply: a vote or term that came after it is still to be saved
+    /// (SONNY-8470).
+    persisted_hard_state: ?st.HardState = null,
     ready_state: rd.ReadyState,
     config: Config,
     transport: ?trans.Transport,
@@ -678,7 +682,13 @@ pub const RaftNode = struct {
         // A staged one (SONNY-6666) is committed: renames, after a sync the
         // consumer did off the lock (or does here if it did not).
         if (self.ready_state.ready_staged) |staged| {
-            try self.storage.commitStagedSnapshot(staged);
+            if (!staged.committed) {
+                try self.storage.commitStagedSnapshot(staged);
+            } else if (try self.storage.loadSnapshotMetadata(self.allocator)) |meta| {
+                // An earlier try failed past the commit point: reading the
+                // metadata finishes the commit (SONNY-8470).
+                stg.freeSnapshotMetadata(self.allocator, meta);
+            }
         } else if (self.ready_state.ready_snapshot) |ready_snap| {
             try self.storage.saveSnapshot(ready_snap);
         }
@@ -687,6 +697,7 @@ pub const RaftNode = struct {
         if (!hs.eql(self.ready_state.prev_hard_state)) {
             try self.storage.saveHardState(hs);
         }
+        self.persisted_hard_state = hs;
 
         // Persist unstable entries to storage, and remember how far:
         // advanceApply marks only those stable (SONNY-6666). A snapshot
@@ -709,8 +720,6 @@ pub const RaftNode = struct {
     /// Phase 2: apply committed entries, update membership, stabilize log.
     /// Must be called after advancePersist() completes (PERF-006).
     pub fn advanceApply(self: *RaftNode) !void {
-        const hs = self.currentHardState();
-
         // Apply committed config entries to MembershipState (SEC-0073).
         // This ensures followers (and leaders after restart) update their
         // voter sets when config change entries are committed.
@@ -750,7 +759,8 @@ pub const RaftNode = struct {
         self.ready_applied_hi = 0;
 
         // Advance ready state.
-        self.ready_state.advance(hs);
+        self.ready_state.advance(self.persisted_hard_state orelse self.ready_state.prev_hard_state);
+        self.persisted_hard_state = null;
 
         // Stabilize the entries advancePersist wrote.
         if (self.persisted_through) |last| {
@@ -816,6 +826,13 @@ pub const RaftNode = struct {
         const applied_term = self.log.term(last_applied) catch 0;
         const cfg = self.membership_state.config();
 
+        // Not saved: not this node's snapshot, ask for it again.
+        const old_index = self.snapshot_state.snapshot_index;
+        const old_term = self.snapshot_state.snapshot_term;
+        errdefer {
+            self.snapshot_state.snapshot_index = old_index;
+            self.snapshot_state.snapshot_term = old_term;
+        }
         const snapshot_val = self.snapshot_state.createLocalSnapshot(
             data,
             last_applied,
@@ -1386,6 +1403,8 @@ pub const RaftNode = struct {
             return;
         }
 
+        const old_index = self.snapshot_state.snapshot_index;
+        const old_term = self.snapshot_state.snapshot_term;
         const result = self.snapshot_state.receiveChunk(msg) catch |err| {
             std.log.warn("InstallSnapshot from leader {d} failed: {s}", .{
                 msg.leader_id, @errorName(err),
@@ -1406,17 +1425,23 @@ pub const RaftNode = struct {
         if (result) |snapshot_val| {
             // Free snapshot data if any fallible operation below fails,
             // preventing up to 256 MiB leak (SEC-0122).
-            errdefer stg.freeSnapshot(self.allocator, snapshot_val);
+            // It is then not held either: the leader sends it again.
+            errdefer {
+                self.snapshot_state.snapshot_index = old_index;
+                self.snapshot_state.snapshot_term = old_term;
+                stg.freeSnapshot(self.allocator, snapshot_val);
+            }
+
+            // Apply snapshot config to MembershipState using the centralized
+            // validation path (SEC-0073, SEC-0099). Before the log is
+            // restored: this can fail, that cannot.
+            if (snapshot_val.metadata.config.voters.len > 0) {
+                try self.membership_state.applySnapshotConfig(snapshot_val.metadata.config);
+            }
 
             // Restore log state from the snapshot so committed/applied/
             // snapshot_index track the snapshot point (SEC-0090).
             try self.log.restore(snapshot_val);
-
-            // Apply snapshot config to MembershipState using the centralized
-            // validation path (SEC-0073, SEC-0099).
-            if (snapshot_val.metadata.config.voters.len > 0) {
-                try self.membership_state.applySnapshotConfig(snapshot_val.metadata.config);
-            }
             // If snapshot is in joint consensus, set pending_config_index
             // so the leader can finalize the transition (SEC-0123).
             if (snapshot_val.metadata.config.is_joint) {
@@ -1457,20 +1482,24 @@ pub const RaftNode = struct {
     /// snapshot; on the last one, restore the log from its metadata and
     /// hand the staged snapshot to the next Ready (SONNY-6666).
     fn receiveStagedChunk(self: *RaftNode, msg: rpc.InstallSnapshot) !void {
+        const old_index = self.snapshot_state.snapshot_index;
+        const old_term = self.snapshot_state.snapshot_term;
         const result = self.snapshot_state.receiveChunkStaged(msg, self.storage) catch |err| {
             self.refuseChunk(msg, err);
             return;
         };
         const staged = result orelse return;
         errdefer {
+            self.snapshot_state.snapshot_index = old_index;
+            self.snapshot_state.snapshot_term = old_term;
             self.storage.releaseStagedSnapshot(staged);
             self.allocator.destroy(staged);
         }
         const meta = staged.metadata;
-        try self.log.restore(.{ .metadata = meta, .data = &.{} });
         if (meta.config.voters.len > 0) {
             try self.membership_state.applySnapshotConfig(meta.config);
         }
+        try self.log.restore(.{ .metadata = meta, .data = &.{} });
         self.pending_config_index = if (meta.config.is_joint) meta.index else 0;
         self.ready_state.setStagedSnapshot(staged, self.storage);
         self.perf_stats.snapshots_installed += 1;
@@ -1612,31 +1641,25 @@ pub const RaftNode = struct {
             }
 
             var wg = p.waitGroup();
-            if (p.submitBatch(batch, .{ .wait_group = &wg })) |result| {
-                // Partial-submit visibility: thread-pool accepted `result.submitted`
-                // peers and silently dropped the rest. Track the count so operators
-                // can observe pool saturation. Peers that weren't submitted keep
-                // `results[i] = null` and fall through to `emptyHeartbeat` in the
-                // send loop below — valid Raft, but an operator-visible signal.
-                if (result.submitted < batch.len) {
-                    self.perf_stats.heartbeat_partial_submits += 1;
-                }
-            } else |_| {
-                // Queue full / total failure: fall back to sequential build.
-                self.perf_stats.heartbeat_partial_submits += 1;
-                for (peers, 0..) |peer, i| {
-                    results[i] = rs.buildAppendEntries(
-                        peer,
-                        &self.log,
-                        self.current_term,
-                        self.id,
-                        self.log.committed,
-                        self.config.max_entries_per_msg,
-                        self.config.max_bytes_per_msg,
-                    ) catch null;
-                }
-            }
+            // The pool takes the first `submitted` tasks, possibly none
+            // (queue full). Track it so operators can observe saturation.
+            const submitted: usize = if (p.submitBatch(batch, .{ .wait_group = &wg })) |result| result.submitted else |_| 0;
+            if (submitted < batch.len) self.perf_stats.heartbeat_partial_submits += 1;
             wg.wait();
+            // The rest is built here: with only an empty heartbeat those
+            // peers got no entries for as long as the pool stayed full
+            // (SONNY-8470). After the wait: the allocator is shared.
+            for (peers[submitted..], results[submitted..]) |peer, *out| {
+                out.* = rs.buildAppendEntries(
+                    peer,
+                    &self.log,
+                    self.current_term,
+                    self.id,
+                    self.log.committed,
+                    self.config.max_entries_per_msg,
+                    self.config.max_bytes_per_msg,
+                ) catch null;
+            }
 
             // Send results. The parallel path only BUILDS AppendEntries on the
             // pool (parallelBuildAE is snapshot-free); snapshot escalation runs

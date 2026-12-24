@@ -25,7 +25,7 @@ pub const RaftLog = struct {
     /// The caller is responsible for loading the snapshot once and passing
     /// the index/term here, avoiding a redundant loadSnapshot() call (PERF-021).
     pub fn init(allocator: std.mem.Allocator, storage: stg.Storage, snap_idx: u64, snap_trm: u64) !RaftLog {
-        const storage_last = storage.lastIndex() catch snap_idx;
+        const storage_last = try storage.lastIndex();
 
         return .{
             .storage = storage,
@@ -281,10 +281,10 @@ pub const RaftLog = struct {
         // Only remove if the term matches.
         if (active[offset].term != term_val) return;
 
-        // Update cache: entries up to `index` are now in storage (PERF-010).
-        if (index > self.cached_storage_last_index) {
-            self.cached_storage_last_index = index;
-        }
+        // Update cache: storage now ends at `index` (PERF-010). That can be
+        // lower than before, when a shorter tail replaced a conflicting one
+        // (SONNY-8470).
+        self.cached_storage_last_index = index;
 
         const remove_count = offset + 1;
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Memory ownership, index checks and durability on error paths of the storage, the log and snapshots (SONNY-8470).
+
 ## [0.2.9] - 2026-12-21
 
 ### Changed
