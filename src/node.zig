@@ -857,10 +857,6 @@ pub const RaftNode = struct {
         // Not saved: not this node's snapshot, ask for it again.
         const old_index = self.snapshot_state.snapshot_index;
         const old_term = self.snapshot_state.snapshot_term;
-        errdefer {
-            self.snapshot_state.snapshot_index = old_index;
-            self.snapshot_state.snapshot_term = old_term;
-        }
         const snapshot_val = self.snapshot_state.createLocalSnapshot(
             data,
             last_applied,
@@ -868,7 +864,11 @@ pub const RaftNode = struct {
             cfg,
         );
 
-        try self.storage.saveSnapshot(snapshot_val);
+        self.storage.saveSnapshot(snapshot_val) catch |err| {
+            self.snapshot_state.snapshot_index = old_index;
+            self.snapshot_state.snapshot_term = old_term;
+            return err;
+        };
         try self.log.compact(last_applied);
     }
 
