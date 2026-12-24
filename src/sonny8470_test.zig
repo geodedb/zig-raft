@@ -369,6 +369,24 @@ test "SONNY-8470: a snapshot that could not be saved is asked for again" {
     try n.advance();
 }
 
+fn refuseCompact(_: *anyopaque, _: u64) anyerror!void {
+    return error.InputOutput;
+}
+
+test "SONNY-8470: a saved snapshot is still known when the log cannot be compacted after it" {
+    var ms = stg.InMemoryStorage.init(alloc);
+    defer ms.deinit();
+    var vtable = ms.storage().vtable.*;
+    var n = try RaftNode.init(alloc, .{ .id = 2, .peers = &.{ 1, 3 } }, .{ .ptr = ms.storage().ptr, .vtable = &vtable });
+    defer n.deinit();
+    try n.step(1, ae(1, 0, 0, &.{ entry(1, 1), entry(2, 1) }, 2));
+    try drain(&n);
+    vtable.compact = refuseCompact;
+    try testing.expectError(error.InputOutput, n.reportSnapshot("state"));
+    try testing.expectEqual(@as(u64, 2), ms.snapshot_data.?.metadata.index);
+    try testing.expectEqual(@as(u64, 2), n.snapshot_state.snapshot_index);
+}
+
 test "SONNY-8470: InMemoryStorage keeps its snapshot when saving a new one runs out of memory" {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
