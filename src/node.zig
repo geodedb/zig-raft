@@ -35,6 +35,14 @@ pub const SNAPSHOT_RESEND_TICKS: u32 = 8;
 /// this (SONNY-6636).
 pub const SNAPSHOT_RESEND_MAX_TICKS: u32 = 256;
 
+/// Terms and snapshot indexes above this are not reached by counting. A
+/// snapshot past it is refused, and a term past it only counts if it is at
+/// most `MAX_TERM_STEP` ahead: every election needs a higher term and every
+/// entry a higher index, so a value near the end of u64 would leave none
+/// (SONNY-8470).
+const HIGH_WATER: u64 = std.math.maxInt(u64) / 2;
+const MAX_TERM_STEP: u64 = 1 << 24;
+
 pub const ConfigError = error{
     InvalidId,
     InvalidElectionTick,
@@ -522,6 +530,22 @@ pub const RaftNode = struct {
             .request_vote_response, .append_entries_response, .install_snapshot_response => {},
         }
 
+        const term = switch (msg) {
+            inline else => |m| m.term,
+        };
+        if (!self.termInReach(term)) {
+            std.log.warn("raft: message from {d} with term {d} out of reach of term {d}, ignoring", .{ from, term, self.current_term });
+            return;
+        }
+        if (msg == .install_snapshot) {
+            const is = msg.install_snapshot;
+            // A leader's log holds no term above its own.
+            if (is.last_included_index > HIGH_WATER or is.last_included_term > is.term) {
+                std.log.warn("raft: InstallSnapshot from {d} at index {d}, term {d} is not valid in term {d}, ignoring", .{ from, is.last_included_index, is.last_included_term, is.term });
+                return;
+            }
+        }
+
         self.perf_stats.messages_stepped += 1;
 
         switch (msg) {
@@ -532,6 +556,10 @@ pub const RaftNode = struct {
             .install_snapshot => |is| try self.handleInstallSnapshot(from, is),
             .install_snapshot_response => |isr| try self.handleInstallSnapshotResponse(from, isr),
         }
+    }
+
+    fn termInReach(self: *const RaftNode, term: u64) bool {
+        return term != std.math.maxInt(u64) and term <= @max(self.current_term, HIGH_WATER) +| MAX_TERM_STEP;
     }
 
     /// Advance internal timers and trigger leader/follower actions.
@@ -1237,7 +1265,9 @@ pub const RaftNode = struct {
                     self.rejectAppendEntries(msg.leader_id);
                     return false;
                 };
-                if (entry.index != expected_index) {
+                // A leader's log holds no term above its own; stored, one
+                // would outrank every candidate's log (SONNY-8470).
+                if (entry.index != expected_index or entry.term > msg.term) {
                     self.rejectAppendEntries(msg.leader_id);
                     return false;
                 }
