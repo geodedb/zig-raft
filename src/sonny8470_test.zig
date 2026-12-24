@@ -442,6 +442,43 @@ test "SONNY-8470: a batch written but not synced is written again by the retry" 
     try testing.expectEqualStrings("payload", got[2].data);
 }
 
+/// What wal leaves when it cannot go on with its file: a closed handle that
+/// refuses every call.
+fn poisonWal(store: *Store) void {
+    const w = &store.fs.wal_log.?;
+    w.file.close(io());
+    w.poisoned = true;
+}
+
+test "SONNY-8470: compaction with a log that must be opened again keeps the log usable" {
+    // Replaced: wal compacted the file, then could not go on with it. Not
+    // replaced: the handle was refusing calls before.
+    for ([_]bool{ true, false }) |replaced| for ([_]bool{ true, false }) |save| {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        try store.fs.appendEntriesImpl(&.{ entry(1, 1), entry(2, 1), entry(3, 1), entry(4, 1), entry(5, 1) });
+        if (replaced) try store.fs.wal_log.?.compact(3);
+        poisonWal(&store);
+        if (save) {
+            try store.fs.saveSnapshotImpl(.{ .metadata = .{ .index = 3, .term = 1, .config = cfg3 }, .data = "state" });
+        } else {
+            try store.fs.compactImpl(3);
+        }
+        try testing.expectEqual(@as(u64, 3), store.fs.snapshot_index);
+        try testing.expectError(stg.StorageError.Compacted, store.fs.entriesImpl(3, 6));
+        // Opening it again makes the replaced file's name durable before
+        // anything is appended to it.
+        const before = store.fs.dir_syncs;
+        try store.fs.appendEntriesImpl(&.{entry(6, 1)});
+        try testing.expect(store.fs.dir_syncs > before);
+        try store.reopen();
+        const got = try store.fs.entriesImpl(4, 7);
+        defer rpc.freeEntries(alloc, got);
+        try testing.expectEqual(@as(usize, 3), got.len);
+    };
+}
+
 test "SONNY-8470: a new entries.wal is made durable in its directory" {
     var store: Store = undefined;
     try store.init();
@@ -489,6 +526,70 @@ test "SONNY-8470: an acknowledgement past the leader's log does not move the pee
     try n.step(3, .{ .append_entries_response = .{ .term = n.current_term, .success = true, .match_index = std.math.maxInt(u64), .conflict_index = 0, .conflict_term = 0 } });
     try testing.expectEqual(next, n.replication_state.?.peers.get(3).?.next_index);
     try testing.expectEqual(@as(u64, 0), n.log.committed);
+}
+
+/// Whether `n` can still become leader by election.
+fn canLead(n: *RaftNode) !bool {
+    for (0..200) |_| {
+        if (n.role == .leader) return true;
+        n.tick(null) catch return false;
+        if (n.role == .candidate) n.step(1, .{ .request_vote_response = .{ .term = n.current_term, .vote_granted = true, .pre_vote = false } }) catch return false;
+        try drain(n);
+    }
+    return n.role == .leader;
+}
+
+test "SONNY-8470: no message leaves a node without a higher term or index to use" {
+    const max = std.math.maxInt(u64);
+    const Start = enum { follower, candidate, leader };
+    for ([_]Start{ .follower, .candidate, .leader }) |start| for ([_]u64{ max, max - 1, max - 1000, max / 2 + (1 << 40) }) |x| {
+        const msgs = [_]rpc.Message{
+            vote(x, 1, 0, 0),
+            .{ .request_vote_response = .{ .term = x, .vote_granted = false, .pre_vote = false } },
+            ae(x, 0, 0, &.{}, 0),
+            // A term the leader does not have itself.
+            ae(5, 0, 0, &.{entry(1, x)}, 0),
+            .{ .append_entries_response = .{ .term = x, .success = false, .match_index = 0, .conflict_index = 0, .conflict_term = 0 } },
+            install(5, x, "x"),
+            install(x, 5, "x"),
+            .{ .install_snapshot_response = .{ .term = x, .success = false } },
+        };
+        for (msgs) |m| {
+            var ms = stg.InMemoryStorage.init(alloc);
+            defer ms.deinit();
+            var n = try RaftNode.init(alloc, .{ .id = 2, .peers = &.{ 1, 3 }, .pre_vote = false, .rng_seed = 1 }, ms.storage());
+            defer n.deinit();
+            switch (start) {
+                .follower => {},
+                .candidate => while (n.role != .candidate) try n.tick(null),
+                .leader => try testing.expect(try canLead(&n)),
+            }
+            n.step(1, m) catch {};
+            try drain(&n);
+            try testing.expect(n.current_term < 100);
+            try testing.expect(n.log.lastTerm() < 100);
+            try testing.expect(n.log.lastIndex() < 100);
+            try testing.expect(try canLead(&n));
+        }
+    };
+}
+
+test "SONNY-8470: a node follows a cluster to any term reached by elections" {
+    const half = std.math.maxInt(u64) / 2;
+    var ms = stg.InMemoryStorage.init(alloc);
+    defer ms.deinit();
+    var n = try memFollower(&ms);
+    defer n.deinit();
+    // A node at term 0 joins; later terms go past the middle.
+    for ([_]u64{ 1 << 40, half, half + 1000, half + 1001 }) |term| {
+        try n.step(1, ae(term, 0, 0, &.{}, 0));
+        try drain(&n);
+        try testing.expectEqual(term, n.current_term);
+    }
+}
+
+fn memFollower(ms: *stg.InMemoryStorage) !RaftNode {
+    return RaftNode.init(alloc, .{ .id = 2, .peers = &.{ 1, 3 } }, ms.storage());
 }
 
 test "SONNY-8470: messages with extreme terms and indexes do not crash a node" {
