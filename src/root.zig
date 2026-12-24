@@ -82,4 +82,5 @@ test {
     _ = @import("sonny6653_test.zig");
     _ = @import("sonny6666_gap_test.zig");
     _ = @import("sonny6666_install_test.zig");
+    _ = @import("sonny8470_test.zig");
 }

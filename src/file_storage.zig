@@ -86,10 +86,12 @@ pub const FileStorage = struct {
     /// error.SimulatedCrash at that step, leaving the files as a crash
     /// would. Honoured only in test builds.
     crash_at: CrashPoint = .none,
+    /// Directory syncs done, for tests.
+    dir_syncs: u64 = 0,
 
     pub const DirectoryAlreadyLocked = error.WouldBlock;
 
-    pub const CrashPoint = enum { none, before_meta_rename, after_meta_rename, after_data_rename };
+    pub const CrashPoint = enum { none, before_meta_rename, after_meta_rename, after_data_rename, staged_sync };
 
     const stage_prefix = "snapshot.stage.";
     const commit_prefix = "snapshot.commit.";
@@ -121,6 +123,7 @@ pub const FileStorage = struct {
         const sync_fd = try std.posix.openat(self.dir.handle, ".", .{ .DIRECTORY = true }, 0);
         defer _ = std.c.close(sync_fd);
         if (std.c.fdatasync(sync_fd) != 0) return error.InputOutput;
+        self.dir_syncs += 1;
     }
 
     pub fn init(allocator: std.mem.Allocator, dir_path: []const u8) !FileStorage {
@@ -436,6 +439,7 @@ pub const FileStorage = struct {
         if (!staged.finished) return error.StagedSnapshotUnfinished;
         if (staged.synced) return;
         if (staged.file) |f| {
+            if (builtin.is_test and self.crash_at == .staged_sync) return error.InputOutput;
             try f.sync(io);
             f.close(io);
             staged.file = null;
