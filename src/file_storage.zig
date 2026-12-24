@@ -644,10 +644,15 @@ pub const FileStorage = struct {
                 std.mem.copyForwards(IndexEntry, items[0..remaining], items[pos + 1 ..]);
                 self.index.shrinkRetainingCapacity(remaining);
                 if (self.wal_log) |*w| {
-                    w.compact(snap_index) catch |err| {
-                        if (!isWalRefusal(err)) return err;
-                        std.log.warn("raft: FileStorage: entries.wal compaction up to snapshot {d} refused: {s}; " ++
-                            "the log is unchanged and stays in use", .{ snap_index, @errorName(err) });
+                    self.compactWal(w, snap_index) catch |err| {
+                        if (isWalRefusal(err)) {
+                            std.log.warn("raft: FileStorage: entries.wal compaction up to snapshot {d} refused: {s}; " ++
+                                "the log is unchanged and stays in use", .{ snap_index, @errorName(err) });
+                        } else {
+                            self.closeWal();
+                            if (err != error.WalPoisoned) return err;
+                            logReplaced(snap_index);
+                        }
                     };
                 }
                 return;
@@ -825,16 +830,24 @@ pub const FileStorage = struct {
         // point is rolled back (on disk and in memory) and the error
         // returned: before, the snapshot stayed advanced over entries the
         // WAL still held while compact() reported failure (SONNY-6611).
-        // Except WalPoisoned: the rewrite may already have replaced the
-        // file, so the advanced snapshot point is the one that matches it.
+        // Except WalPoisoned: the file was replaced and matches the advanced
+        // snapshot point, only its handle is unusable. The log is closed and
+        // the next use opens it again, which also syncs the directory before
+        // anything is appended (SONNY-8470). Should the handle have been
+        // poisoned before, the file still holds the records <= index, which
+        // recoverWal skips.
         if (self.wal_log) |*w| {
-            w.compact(index) catch |err| {
+            self.compactWal(w, index) catch |err| {
                 if (isWalRefusal(err)) {
                     std.log.warn("raft: FileStorage: entries.wal compaction up to {d} refused: {s}; " ++
                         "the log is unchanged and stays in use", .{ index, @errorName(err) });
                 } else {
-                    if (err != error.WalPoisoned) self.rollbackSnapshotPoint(old_index, old_term, had_meta, cached_cfg);
-                    return err;
+                    self.closeWal();
+                    if (err != error.WalPoisoned) {
+                        self.rollbackSnapshotPoint(old_index, old_term, had_meta, cached_cfg);
+                        return err;
+                    }
+                    logReplaced(index);
                 }
             };
         }
@@ -1149,6 +1162,14 @@ pub const FileStorage = struct {
         return w;
     }
 
+    /// Compact the log and make its new file's name durable, before anything
+    /// is appended to that file. WalPoisoned when it was replaced but cannot
+    /// be used until it is opened again (SONNY-8470).
+    fn compactWal(self: *FileStorage, w: *wal_mod.WriteAheadLog, index: u64) !void {
+        try w.compact(index);
+        self.syncDir() catch return error.WalPoisoned;
+    }
+
     fn closeWal(self: *FileStorage) void {
         if (self.wal_log) |*w| w.deinit();
         self.wal_log = null;
@@ -1305,6 +1326,10 @@ pub const FileStorage = struct {
 /// log it cannot read, leaving the file untouched.
 fn isWalRefusal(err: anyerror) bool {
     return err == error.WalCorrupted or err == error.WalAuthFailed or err == error.WalEncryptionMismatch;
+}
+
+fn logReplaced(index: u64) void {
+    std.log.warn("raft: FileStorage: entries.wal was compacted up to {d}, but must be opened again before its next use", .{index});
 }
 
 /// Map wal's recovery errors to StorageError; other errors pass through.
