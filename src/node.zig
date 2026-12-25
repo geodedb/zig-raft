@@ -317,7 +317,7 @@ pub const RaftNode = struct {
         // The newest config entry in the log counts, committed or not.
         var configs = try mem.ConfigHistory.init(allocator, snap_idx, membership_inst.config());
         errdefer configs.deinit();
-        try readConfigs(&configs, &log_inst);
+        try readConfigs(&configs, &log_inst, 0);
         if (configs.items.items.len > 1) {
             const newest = configs.last();
             try membership_inst.applyConfig(.{ .index = newest.index, .term = newest.term, .kind = .config, .data = newest.data });
@@ -489,7 +489,7 @@ pub const RaftNode = struct {
 
     pub fn proposeConfigChange(self: *RaftNode, new_peers: []const u64) !void {
         if (self.role != .leader) return error.NotLeader;
-        if (self.configs_stale) try self.rebuildConfigs();
+        _ = try self.currentConfigs();
 
         // More voters than `applyConfig` accepts would commit an entry no
         // node can apply (SONNY-8470).
@@ -551,8 +551,9 @@ pub const RaftNode = struct {
     }
 
     /// Note the config entries between the last config noted and the log's end.
-    fn readConfigs(configs: *mem.ConfigHistory, log: *raft_log.RaftLog) !void {
-        var lo = @max(configs.last().index, log.snapshot_index) + 1;
+    /// None is missing up to `through`.
+    fn readConfigs(configs: *mem.ConfigHistory, log: *raft_log.RaftLog, through: u64) !void {
+        var lo = @max(configs.last().index, log.snapshot_index, through) + 1;
         const end = log.lastIndex() + 1;
         // About 16 MiB at a time, going by the size of the entries before.
         var count: u64 = 16;
@@ -574,7 +575,7 @@ pub const RaftNode = struct {
     /// was replaced go, new ones count from here on.
     fn followConfigs(self: *RaftNode, entries: []const rpc.Entry) !void {
         errdefer self.configs_stale = true;
-        var changed = try self.dropReplacedConfigs();
+        var changed = try self.dropReplacedConfigs(0);
         for (entries) |entry| {
             const before = self.configs.last().index;
             if (entry.index > self.log.snapshot_index) try self.configs.note(entry);
@@ -583,20 +584,29 @@ pub const RaftNode = struct {
         if (changed) try self.useLastConfig();
     }
 
-    fn dropReplacedConfigs(self: *RaftNode) !bool {
+    /// The configs up to `through` are known to stand.
+    fn dropReplacedConfigs(self: *RaftNode, through: u64) !bool {
         var dropped = false;
         while (self.configs.items.items.len > 1) {
             const item = self.configs.last();
-            if (try self.log.holds(item.index, item.term)) break;
+            if (item.index <= through or try self.log.holds(item.index, item.term)) break;
             self.configs.dropLast();
             dropped = true;
         }
         return dropped;
     }
 
-    fn rebuildConfigs(self: *RaftNode) !void {
-        _ = try self.dropReplacedConfigs();
-        try readConfigs(&self.configs, &self.log);
+    /// The configs of the log. Read them through this, not from the field:
+    /// noting them may have failed when their entries were stored.
+    fn currentConfigs(self: *RaftNode) !*mem.ConfigHistory {
+        if (self.configs_stale) try self.rebuildConfigs(0);
+        return &self.configs;
+    }
+
+    /// Bring `configs` up to the log; those up to `through` are right.
+    fn rebuildConfigs(self: *RaftNode, through: u64) !void {
+        _ = try self.dropReplacedConfigs(through);
+        try readConfigs(&self.configs, &self.log, through);
         try self.useLastConfig();
         self.configs_stale = false;
     }
@@ -613,7 +623,7 @@ pub const RaftNode = struct {
 
     /// The config in force at `index`; free it with `freeConfig`.
     fn configAt(self: *RaftNode, index: u64) !rpc.ClusterConfig {
-        return (try mem.MembershipState.deserializeConfig(self.allocator, self.configs.at(index).data)).config;
+        return (try mem.MembershipState.deserializeConfig(self.allocator, (try self.currentConfigs()).at(index).data)).config;
     }
 
     fn freeConfig(self: *RaftNode, cfg: rpc.ClusterConfig) void {
@@ -626,7 +636,7 @@ pub const RaftNode = struct {
     /// still be needed to lead (Raft thesis §4.2.2).
     fn mayLead(self: *RaftNode, id: u64) !bool {
         if (mem.isVoter(self.membership_state.config(), id)) return true;
-        if (self.configs.last().index <= self.log.committed) return false;
+        if ((try self.currentConfigs()).last().index <= self.log.committed) return false;
         const cfg = try self.configAt(self.log.committed);
         defer self.freeConfig(cfg);
         return mem.isVoter(cfg, id);
@@ -638,7 +648,7 @@ pub const RaftNode = struct {
     /// names, and to those the transport verified.
     fn mayAsk(self: *RaftNode, sender: Sender) !bool {
         if (sender.verified or mem.isVoter(self.membership_state.config(), sender.id)) return true;
-        for (self.configs.items.items) |item| {
+        for ((try self.currentConfigs()).items.items) |item| {
             const cfg = (try mem.MembershipState.deserializeConfig(self.allocator, item.data)).config;
             defer self.freeConfig(cfg);
             if (mem.isVoter(cfg, sender.id)) return true;
@@ -719,7 +729,7 @@ pub const RaftNode = struct {
 
         self.perf_stats.messages_stepped += 1;
         self.retrySettleSnapshot();
-        if (self.configs_stale) try self.rebuildConfigs();
+        _ = try self.currentConfigs();
 
         switch (msg) {
             .request_vote => |rv| try self.handleRequestVote(sender, rv),
@@ -741,7 +751,7 @@ pub const RaftNode = struct {
     pub fn tick(self: *RaftNode, pool: ?*tp.ThreadPool) !void {
         self.perf_stats.ticks += 1;
         self.retrySettleSnapshot();
-        if (self.configs_stale) try self.rebuildConfigs();
+        _ = try self.currentConfigs();
         if (self.role == .leader) {
             self.election_state.tickHeartbeat();
             if (self.election_state.heartbeatTimeoutElapsed()) {
@@ -963,7 +973,7 @@ pub const RaftNode = struct {
         const index = self.log.applied;
         const term = try self.log.term(index);
         // Not the active one, which may be newer than `index`.
-        const cfg = try mem.MembershipState.deserializeConfig(self.allocator, self.configs.at(index).data);
+        const cfg = try mem.MembershipState.deserializeConfig(self.allocator, (try self.currentConfigs()).at(index).data);
         return .{
             .index = index,
             .term = term,
@@ -985,6 +995,8 @@ pub const RaftNode = struct {
     /// error.SnapshotTermMismatch: the log's term at that index differs.
     /// In each case nothing changed; release the staged snapshot.
     pub fn commitSnapshot(self: *RaftNode, staged: *stg.StagedSnapshot) !void {
+        // Their entries go with the log.
+        _ = try self.currentConfigs();
         const index = staged.metadata.index;
         if (index <= self.log.snapshot_index) return error.SnapshotOutOfDate;
         if (index > self.log.applied) return error.SnapshotNotApplied;
@@ -997,7 +1009,9 @@ pub const RaftNode = struct {
         try self.compactLog(index);
     }
 
+    /// For the snapshot at `index`, which was saved with the config there.
     fn compactLog(self: *RaftNode, index: u64) !void {
+        if (self.configs_stale) try self.rebuildConfigs(index);
         try self.log.compact(index);
         self.configs.compact(self.log.snapshot_index);
     }
@@ -1506,12 +1520,16 @@ pub const RaftNode = struct {
             return;
         }
 
-        const result = try self.log.maybeAppend(
+        const result = self.log.maybeAppend(
             msg.prev_log_index,
             msg.prev_log_term,
             msg.leader_commit,
             msg.entries,
-        );
+        ) catch |err| {
+            // It may have dropped entries before it failed.
+            self.configs_stale = true;
+            return err;
+        };
 
         if (result) |match_index| {
             try self.followConfigs(msg.entries);
@@ -2138,6 +2156,8 @@ pub const RaftNode = struct {
     }
 
     fn maybeCommit(self: *RaftNode) void {
+        // Whose acknowledgements count is known again after the next tick.
+        if (self.configs_stale) return;
         if (self.replication_state) |*rs| {
             const cfg = self.membership_state.config();
             _ = rs.maybeCommit(
