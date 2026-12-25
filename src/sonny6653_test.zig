@@ -9,7 +9,7 @@
 //! tests drive the staged API (stage off the lock, commit under it) and the
 //! streamed leader send (the Ready hands the send to the consumer, which
 //! reads the snapshot off the lock) through real RaftNodes on FileStorage,
-//! time the part that runs under the lock, and crash the commit at each
+//! count the bytes the part under the lock moves, and crash the commit at each
 //! step to show the previous snapshot survives until the commit point.
 
 const std = @import("std");
@@ -24,22 +24,10 @@ const RaftNode = node_mod.RaftNode;
 const FileStorage = fstg.FileStorage;
 const alloc = std.testing.allocator;
 
-/// The lock budget a commit or a streaming leader's tick must stay under,
-/// whatever the snapshot size: geode's whole tick budget. The commit is a
-/// few renames and directory syncs (tens of ms on a slow disk); a 64 MiB
-/// write + fsync under the lock took 175 ms (ReleaseFast) to 1.8 s (Debug)
-/// on the same disk.
-const LOCK_BUDGET_NS: u64 = 250 * std.time.ns_per_ms;
-/// The fastest of several commits must also stay well below it, so one slow
-/// fsync on a busy machine does not hide a commit that scales with the data.
-const LOCK_TYPICAL_NS: u64 = 100 * std.time.ns_per_ms;
-
 const BIG: usize = 64 * 1024 * 1024;
-
-fn nowNs() u64 {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    return @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
-}
+/// What a section under the lock may read and write, whatever the size of the
+/// snapshot: the commit is a few renames and directory syncs.
+const SMALL: u64 = 64 * 1024;
 
 const Store = struct {
     tmp: std.testing.TmpDir,
@@ -117,7 +105,33 @@ fn singleLeader(store: *Store, count: u32) !RaftNode {
     return n;
 }
 
-test "SONNY-6653: committing a staged 64 MiB snapshot holds the node lock briefly" {
+/// Stages a snapshot on another thread; the write starts only when told to.
+const HeldStage = struct {
+    real: stg.Storage,
+    vtable: stg.Storage.VTable,
+    snap: rpc.Snapshot,
+    started: std.Io.Event = .unset,
+    may_write: std.Io.Event = .unset,
+    result: anyerror!stg.StagedSnapshot = error.NotStaged,
+
+    var current: *HeldStage = undefined;
+
+    fn stageImpl(ptr: *anyopaque, snap: rpc.Snapshot) anyerror!stg.StagedSnapshot {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        current.started.set(io);
+        current.may_write.waitUncancelable(io);
+        return current.real.vtable.stageSnapshot.?(ptr, snap);
+    }
+
+    fn run(self: *HeldStage) void {
+        self.vtable.stageSnapshot = &stageImpl;
+        current = self;
+        self.result = (stg.Storage{ .ptr = self.real.ptr, .vtable = &self.vtable }).stageSnapshot(alloc, self.snap);
+    }
+};
+
+test "SONNY-6653: a node goes on while a 64 MiB snapshot is staged, and the commit moves none of its data" {
+    const io = std.Io.Threaded.global_single_threaded.io();
     var store: Store = undefined;
     try store.init();
     defer store.deinit();
@@ -128,40 +142,34 @@ test "SONNY-6653: committing a staged 64 MiB snapshot holds the node lock briefl
     defer alloc.free(data);
     const storage = store.fs.storage();
 
-    var fastest: u64 = std.math.maxInt(u64);
-    var slowest: u64 = 0;
-    var point: node_mod.SnapshotPoint = undefined;
-    var round: u8 = 0;
-    while (round < 3) : (round += 1) {
-        if (round > 0) {
-            try n.propose("more");
-            _ = try n.ready();
-            try n.advance();
-            _ = try n.ready();
-            try n.advance();
-            point.deinit();
-        }
-        data[0] = round;
-
-        // Under the lock: where the snapshot is taken.
-        point = try n.snapshotPoint();
-        try std.testing.expect(point.index >= 8);
-
-        // Off the lock: write and fsync the 64 MiB.
-        var staged = try storage.stageSnapshot(alloc, .{ .metadata = point.metadata(), .data = data });
-        defer storage.releaseStagedSnapshot(&staged);
-
-        // Under the lock: the commit.
-        const t0 = nowNs();
-        try n.commitSnapshot(&staged);
-        const held = nowNs() - t0;
-        std.log.info("SONNY-6653: commit of a staged 64 MiB snapshot held the lock {d} us", .{held / 1000});
-        fastest = @min(fastest, held);
-        slowest = @max(slowest, held);
-    }
+    // Under the lock: where the snapshot is taken.
+    var point = try n.snapshotPoint();
     defer point.deinit();
-    try std.testing.expect(slowest < LOCK_BUDGET_NS);
-    try std.testing.expect(fastest < LOCK_TYPICAL_NS);
+    try std.testing.expect(point.index >= 8);
+
+    // Off the lock: write and fsync the 64 MiB, held up until the node has
+    // committed and applied another entry.
+    var held: HeldStage = .{ .real = storage, .vtable = storage.vtable.*, .snap = .{ .metadata = point.metadata(), .data = data } };
+    {
+        const thread = try std.Thread.spawn(.{}, HeldStage.run, .{&held});
+        defer thread.join();
+        defer held.may_write.set(io);
+        held.started.waitUncancelable(io);
+        try n.propose("more");
+        for (0..2) |_| {
+            _ = try n.ready();
+            try n.advance();
+        }
+        try std.testing.expectEqual(point.index + 1, n.log.applied);
+    }
+    var staged = try held.result;
+    defer storage.releaseStagedSnapshot(&staged);
+    try std.testing.expect(staged.synced);
+
+    // Under the lock: the commit.
+    const before = tc.bytesMoved();
+    try n.commitSnapshot(&staged);
+    try std.testing.expect(tc.bytesSince(before) < SMALL);
 
     try std.testing.expectEqual(point.index, n.log.snapshot_index);
     n.deinit();
@@ -377,12 +385,10 @@ test "SONNY-6653: a streaming leader's tick does no snapshot I/O; the consumer s
 
     // Under the lock: the tick that finds node 2 behind the snapshot, and
     // the consumer cycle after it.
-    const t0 = nowNs();
+    const before = tc.bytesMoved();
     try leader.tick(null);
     try fx.cluster.flush(leader);
-    const held = nowNs() - t0;
-    std.log.info("SONNY-6653: streaming leader tick held the lock {d} us", .{held / 1000});
-    try std.testing.expect(held < LOCK_TYPICAL_NS);
+    try std.testing.expect(tc.bytesSince(before) < SMALL);
     try std.testing.expectEqual(@as(usize, 1), fx.cluster.sends.items.len);
     const req = fx.cluster.sends.items[0];
     try std.testing.expectEqual(@as(u64, 2), req.to);

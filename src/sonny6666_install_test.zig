@@ -8,9 +8,10 @@
 //! file off the lock, and `advancePersist()` commits it with renames.
 //!
 //! These tests stream a real 1 GiB snapshot (`snapshot.streamSnapshot`, as
-//! a leader does) into a follower on FileStorage, time every section that
-//! runs under the lock, and take a copy of the follower's directory at
-//! every step of an install to show what a crash there leaves.
+//! a leader does) into a follower on FileStorage, hold up the sync of the
+//! data while the follower goes on under the lock, count the bytes every
+//! section under the lock moves, and take a copy of the follower's directory
+//! at every step of an install to show what a crash there leaves.
 
 const std = @import("std");
 const rpc = @import("rpc.zig");
@@ -19,21 +20,17 @@ const node_mod = @import("node.zig");
 const fstg = @import("file_storage.zig");
 const trans = @import("transport.zig");
 const snap_mod = @import("snapshot.zig");
+const tc = @import("cluster_testing.zig");
 
 const RaftNode = node_mod.RaftNode;
 const FileStorage = fstg.FileStorage;
 const alloc = std.testing.allocator;
 
-/// Geode's tick budget: no section under the lock may exceed it.
-const LOCK_BUDGET_NS: u64 = 250 * std.time.ns_per_ms;
-/// The commit (renames and directory syncs) stays well below it.
-const COMMIT_BUDGET_NS: u64 = 100 * std.time.ns_per_ms;
+const CHUNK = 1024 * 1024;
+/// What a section under the lock may read and write besides a chunk.
+const SMALL = 64 * 1024;
 
 const cfg3 = rpc.ClusterConfig{ .voters = &.{ 1, 2, 3 }, .voters_outgoing = &.{}, .is_joint = false };
-
-fn nowNs() u64 {
-    return @intCast(std.Io.Clock.Timestamp.now(io(), .awake).raw.nanoseconds);
-}
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -130,101 +127,177 @@ const PeakAllocator = struct {
     }
 };
 
-/// The consumer of a follower: every message is stepped under the "lock",
-/// a staged snapshot in the Ready is synced with the lock released, and
-/// the time of every locked section is recorded.
+/// The consumer of a follower: every message is stepped under the lock, and
+/// a staged snapshot in the Ready is synced on another thread without it.
+/// That sync does not finish before the node has worked under the lock.
 const LockedFollower = struct {
     node: *RaftNode,
-    storage: stg.Storage,
-    longest: u64 = 0,
-    longest_commit: u64 = 0,
-    sections: u64 = 0,
+    store: *Store,
+    vtable: stg.Storage.VTable = undefined,
+    lock: std.Io.Mutex = .init,
+    sync_started: std.Io.Event = .unset,
+    sync_may_finish: std.Io.Event = .unset,
+    sync_error: ?anyerror = null,
+    syncs: u32 = 0,
+    synced_under_lock: bool = false,
+    committed_unsynced: bool = false,
+    /// The most bytes a section under the lock moved, and the commit's.
+    most_moved: u64 = 0,
+    commit_moved: u64 = 0,
     staged_seen: u32 = 0,
     last_checksum: [32]u8 = .{0} ** 32,
     failure: ?anyerror = null,
 
     const vtable_inst = trans.Transport.VTable{ .send = &sendImpl };
 
-    fn transport(self: *LockedFollower) trans.Transport {
-        return .{ .ptr = @ptrCast(self), .vtable = &vtable_inst };
+    /// The storage hands its functions the FileStorage; the test finds its
+    /// way back from there.
+    var current: *LockedFollower = undefined;
+
+    /// The follower's storage, with the calls of interest observed.
+    fn storage(self: *LockedFollower) stg.Storage {
+        const real = self.store.fs.storage();
+        self.vtable = real.vtable.*;
+        self.vtable.syncStagedSnapshot = &syncImpl;
+        self.vtable.commitStagedSnapshot = &commitImpl;
+        current = self;
+        return .{ .ptr = real.ptr, .vtable = &self.vtable };
     }
 
-    fn record(self: *LockedFollower, t0: u64) u64 {
-        const held = nowNs() - t0;
-        self.longest = @max(self.longest, held);
-        self.sections += 1;
-        return held;
+    fn syncImpl(ptr: *anyopaque, staged: *stg.StagedSnapshot) anyerror!void {
+        const self = current;
+        self.syncs += 1;
+        if (self.lock.tryLock()) {
+            self.lock.unlock(io());
+            self.sync_started.set(io());
+            self.sync_may_finish.waitUncancelable(io());
+        } else self.synced_under_lock = true;
+        return self.store.fs.storage().vtable.syncStagedSnapshot.?(ptr, staged);
+    }
+
+    fn commitImpl(ptr: *anyopaque, staged: *stg.StagedSnapshot) anyerror!void {
+        if (!staged.synced) current.committed_unsynced = true;
+        return current.store.fs.storage().vtable.commitStagedSnapshot.?(ptr, staged);
+    }
+
+    fn transport(self: *LockedFollower) trans.Transport {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable_inst };
     }
 
     fn sendImpl(ptr: *anyopaque, to: u64, msg: rpc.Message) void {
         const self: *LockedFollower = @ptrCast(@alignCast(ptr));
         std.debug.assert(to == self.node.id);
+        if (self.failure != null) return;
         if (msg == .install_snapshot and msg.install_snapshot.done) self.last_checksum = msg.install_snapshot.checksum;
         self.deliver(msg) catch |err| {
-            if (self.failure == null) self.failure = err;
+            self.failure = err;
         };
     }
 
+    fn sync(self: *LockedFollower, staged: *stg.StagedSnapshot) void {
+        self.node.storage.syncStagedSnapshot(staged) catch |err| {
+            self.sync_error = err;
+        };
+        // Also when it never got as far as the storage.
+        self.sync_started.set(io());
+    }
+
+    /// Returns the bytes moved since `before`, under the lock until now.
+    fn unlock(self: *LockedFollower, before: ?u64) u64 {
+        const moved = tc.bytesSince(before);
+        self.lock.unlock(io());
+        self.most_moved = @max(self.most_moved, moved);
+        return moved;
+    }
+
     fn deliver(self: *LockedFollower, msg: rpc.Message) !void {
-        // Locked: step, then the Ready.
-        var t0 = nowNs();
-        try self.node.step(1, msg);
-        const rd = try self.node.ready();
-        const step_held = self.record(t0);
-        if (step_held >= LOCK_BUDGET_NS) {
-            std.debug.print("SONNY-6666: step/ready exceeded lock budget: {d} us, message {s}, section {d}\n", .{ step_held / 1000, @tagName(msg), self.sections });
-        }
+        const rd = rd: {
+            self.lock.lockUncancelable(io());
+            const before = tc.bytesMoved();
+            defer _ = self.unlock(before);
+            try self.node.step(1, msg);
+            break :rd try self.node.ready();
+        };
 
         if (rd.staged_snapshot) |staged| {
-            // Unlocked: sync the staged snapshot.
             self.staged_seen += 1;
-            try self.storage.syncStagedSnapshot(staged);
+            const thread = try std.Thread.spawn(.{}, sync, .{ self, staged });
+            defer thread.join();
+            defer self.sync_may_finish.set(io());
+            self.sync_started.waitUncancelable(io());
+            // The data is not on disk yet; the node works all the same.
+            try std.testing.expect(!staged.synced);
+            try self.workUnderLock();
+            try std.testing.expect(!staged.synced);
         }
+        if (self.sync_error) |err| return err;
 
-        // Locked again: commit and finish the cycle.
-        t0 = nowNs();
+        self.lock.lockUncancelable(io());
+        const before = tc.bytesMoved();
+        defer {
+            const moved = self.unlock(before);
+            if (rd.staged_snapshot != null) self.commit_moved = moved;
+        }
         try self.node.advancePersist();
         try self.node.advanceApply();
-        const held = self.record(t0);
-        if (held >= COMMIT_BUDGET_NS) {
-            std.debug.print("SONNY-6666: advance exceeded commit budget: {d} us, staged {}, section {d}\n", .{ held / 1000, rd.staged_snapshot != null, self.sections });
+    }
+
+    /// The leader's heartbeats and the node's timer, for longer than any
+    /// election timeout: it goes on following.
+    fn workUnderLock(self: *LockedFollower) !void {
+        for (0..3 * self.node.election_state.election_tick) |_| {
+            try std.testing.expect(self.lock.tryLock());
+            defer self.lock.unlock(io());
+            try self.node.tick(null);
+            try self.node.step(1, .{ .append_entries = .{
+                .term = 1,
+                .leader_id = 1,
+                .prev_log_index = 100,
+                .prev_log_term = 1,
+                .entries = &.{},
+                .leader_commit = 100,
+            } });
+            try std.testing.expectEqual(.follower, self.node.role);
+            try std.testing.expectEqual(@as(?u64, 1), self.node.leader_id);
         }
-        if (rd.staged_snapshot != null) self.longest_commit = @max(self.longest_commit, held);
     }
 };
 
-test "SONNY-6666: a 1 GiB install never holds the follower's lock long, and never holds the snapshot in memory" {
+test "SONNY-6666: the follower's lock is free while a 1 GiB install is synced, and the snapshot is never in memory" {
     var peak = PeakAllocator{ .child = alloc };
     var store: Store = undefined;
     try store.init(peak.allocator());
     defer store.deinit();
-    var n = try RaftNode.init(peak.allocator(), .{
+    var n: RaftNode = undefined;
+    var consumer = LockedFollower{ .node = &n, .store = &store };
+    n = try RaftNode.init(peak.allocator(), .{
         .id = 2,
         .peers = &.{ 1, 3 },
         .stage_received_snapshots = true,
         .max_snapshot_size = 0,
-    }, store.fs.storage());
+    }, consumer.storage());
     defer n.deinit();
 
     const size: u64 = 1024 * 1024 * 1024;
     var reader = PatternReader{ .metadata = .{ .index = 100, .term = 1, .config = cfg3 }, .size = size };
-    var consumer = LockedFollower{ .node = &n, .storage = store.fs.storage() };
     try snap_mod.streamSnapshot(alloc, &reader, .{
         .to = 2,
         .term = 1,
         .leader_id = 1,
         .index = 100,
         .offset = 0,
-        .chunk_size = 1024 * 1024,
+        .chunk_size = CHUNK,
     }, consumer.transport());
     if (consumer.failure) |err| return err;
 
-    std.log.info("SONNY-6666: 1 GiB install: {d} locked sections, longest {d} us, commit {d} us, largest allocation {d} B", .{
-        consumer.sections, consumer.longest / 1000, consumer.longest_commit / 1000, peak.largest,
-    });
+    // Synced once, off the lock.
     try std.testing.expectEqual(@as(u32, 1), consumer.staged_seen);
-    try std.testing.expect(consumer.longest < LOCK_BUDGET_NS);
-    try std.testing.expect(consumer.longest_commit < COMMIT_BUDGET_NS);
+    try std.testing.expectEqual(@as(u32, 1), consumer.syncs);
+    try std.testing.expect(!consumer.synced_under_lock);
+    try std.testing.expect(!consumer.committed_unsynced);
+    // Under it a section writes one chunk, and the commit none of the data.
+    try std.testing.expect(consumer.most_moved < CHUNK + SMALL);
+    try std.testing.expect(consumer.commit_moved < SMALL);
     // One chunk, not the snapshot.
     try std.testing.expect(peak.largest < 8 * 1024 * 1024);
 
