@@ -557,6 +557,7 @@ pub const RaftNode = struct {
         }
 
         self.perf_stats.messages_stepped += 1;
+        self.retrySettleSnapshot();
 
         switch (msg) {
             .request_vote => |rv| try self.handleRequestVote(from, rv),
@@ -577,6 +578,7 @@ pub const RaftNode = struct {
     /// AppendEntries payloads in parallel during leader heartbeats.
     pub fn tick(self: *RaftNode, pool: ?*tp.ThreadPool) !void {
         self.perf_stats.ticks += 1;
+        self.retrySettleSnapshot();
         if (self.role == .leader) {
             self.election_state.tickHeartbeat();
             if (self.election_state.heartbeatTimeoutElapsed()) {
@@ -705,11 +707,7 @@ pub const RaftNode = struct {
     /// announce the vote, term and entries just persisted (SONNY-6592). If
     /// it fails, do not send them.
     pub fn advancePersist(self: *RaftNode) !void {
-        // Tried again each cycle; a storage with an unfinished commit
-        // refuses the writes below itself.
-        if (self.snapshot_unsettled) self.settleSnapshot() catch |err| {
-            std.log.warn("raft: cannot read the storage's snapshot: {s}", .{@errorName(err)});
-        };
+        self.retrySettleSnapshot();
         const hs = self.currentHardState();
 
         // Persist a follower-installed snapshot to durable storage BEFORE any
@@ -899,6 +897,15 @@ pub const RaftNode = struct {
         self.snapshot_unsettled = true;
         self.settleSnapshot() catch return err;
         if (self.log.snapshot_index < index) return err;
+    }
+
+    /// Tried again before anything reads or writes the log; a storage with
+    /// an unfinished commit refuses writes itself.
+    fn retrySettleSnapshot(self: *RaftNode) void {
+        if (!self.snapshot_unsettled) return;
+        self.settleSnapshot() catch |err| {
+            std.log.warn("raft: cannot read the storage's snapshot: {s}", .{@errorName(err)});
+        };
     }
 
     /// Bring the log to the storage's snapshot (reading its metadata
