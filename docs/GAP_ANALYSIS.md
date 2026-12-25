@@ -197,6 +197,7 @@ For detailed descriptions, evidence, and remediation guidance for each finding, 
 ### Resolved Performance Highlights
 
 26 of 35 tracked findings resolved (1 deferred, 3 Won't Do, 1 maintenance open). Key wins:
+
 - **PERF-001 (P0, 100):** Eliminated heap allocations in commit path via `[16]u64` stack buffers
 - **PERF-002 (P1, 80):** Removed double `log.slice()` in ready/advance cycle
 - **PERF-003 (P1, 80):** Added `borrowUnstable()` zero-copy path for unstable-only reads
@@ -230,30 +231,35 @@ For detailed descriptions, evidence, and remediation guidance for each finding, 
 5 new gaps found in Pass 20. GAP-0014 was partially fixed in Pass 19 — 3 residual sub-issues split into GAP-0020/0021/0022. GAP-0023 is a regression of the GAP-0013 fix.
 
 ### GAP-0020: Spec WAL record field order does not match implementation
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec line 46 shows `[index][term][kind][data_len][data][crc32]` but `file_storage.zig:323-326` writes `[data_len][index][term][kind][data][crc32]`. The `data_len` field comes FIRST in code but FOURTH in spec.
 - **Recommended fix:** Update spec to match `file_storage.zig:25` internal doc comment.
 
 ### GAP-0021: Spec claims .idx file exists but implementation uses in-memory index only
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec line 48 describes a persistent `.idx` file, but `file_storage.zig:81` uses `std.ArrayList(IndexEntry)` in-memory only, rebuilt from WAL scan on `init()`.
 - **Recommended fix:** Update spec to describe in-memory index built from WAL scan.
 
 ### GAP-0022: Spec says appendEntries uses temp+rename but implementation appends directly
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec line 49 says `appendEntries` writes to temp file then renames. Implementation at `file_storage.zig:338-342` appends directly to WAL via `seekTo + writeAll + fsync`. Only `compact()` uses temp+rename.
 - **Recommended fix:** Update spec to describe direct append + fdatasync + CRC-based torn write detection.
 
 ### GAP-0023: README Quick Start has 4 compile errors (regression of GAP-0013)
+
 - **Category:** Docs
 - **Severity:** Medium
 - **Current state:** `README.md:50` uses `try` on non-error `InMemoryStorage.init()`. Lines 60-61 miss `try` on `tick()` and `ready()`. Line 63 passes `&rd` to `advance()` which takes no argument.
 - **Recommended fix:** Fix all 4 errors: remove `try` from `InMemoryStorage.init`, add `try` to `tick/ready/advance`, remove `&rd` argument.
 
 ### GAP-0024: Spec step() signature missing `from: u64` parameter
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec line 117 shows `step(msg: Message, task)` but `node.zig:370` has `step(from: u64, msg: Message, task)`.
@@ -266,36 +272,42 @@ For detailed descriptions, evidence, and remediation guidance for each finding, 
 6 spec documentation drift gaps found in Pass 19. GAP-0014 partially fixed (residual issues tracked as GAP-0020/0021/0022). GAP-0015 through GAP-0019 confirmed resolved in Pass 20.
 
 ### GAP-0014: Spec says "protobuf-encoded Entry" but impl uses custom binary WAL format
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec line 46 says "protobuf-encoded Entry" but `file_storage.zig:22-26` uses a custom binary format (index/term/kind/data_len/data/CRC32).
 - **Recommended fix:** Update spec to describe actual WAL record format.
 
 ### GAP-0015: Spec sections 4/7 still say "CRC32" for snapshot verification (incomplete GAP-0009 fix)
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** GAP-0009 fixed the InstallSnapshot RPC definition, but prose in spec sections 4 and 7 (lines ~185, ~404) still says "CRC32 verification" when implementation uses BLAKE3 for snapshot chunks.
 - **Recommended fix:** Search-and-replace remaining CRC32 snapshot references in spec prose.
 
 ### GAP-0016: Spec says `loadHardState` returns `?HardState` but impl returns `HardState`
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec line 288 (added by GAP-0012 fix) shows `loadHardState` returning `?HardState` (optional), but `storage.zig:16` returns `HardState` (non-optional, uses `HardState.initial` as sentinel).
 - **Recommended fix:** Update spec to match implementation return type.
 
 ### GAP-0017: Spec module layout shows FileStorage in `storage.zig` but impl has separate `file_storage.zig`
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec line 191 lists `storage.zig` as containing both Storage vtable + InMemoryStorage + FileStorage. Implementation has FileStorage in a separate 1,700-line `file_storage.zig`.
 - **Recommended fix:** Update spec module layout to show separate `file_storage.zig`.
 
 ### GAP-0018: `docs/REQUIREMENTS.md` is entirely stale
+
 - **Category:** Docs
 - **Severity:** Medium
 - **Current state:** `docs/REQUIREMENTS.md` references Geode file paths (`src/distributed/raft.zig`) that no longer exist. Requirements are superseded by the design spec.
 - **Recommended fix:** Remove or replace with pointer to design spec.
 
 ### GAP-0019: Spec section 10 line counts outdated
+
 - **Category:** Docs
 - **Severity:** Low
 - **Current state:** Spec lines 554-560 say ~3,500 source lines; actual is ~7,675 lines across 14 modules.
@@ -306,6 +318,7 @@ For detailed descriptions, evidence, and remediation guidance for each finding, 
 ### Process Gap: 34 Resolved Issues Not Closed on Platform
 
 34 GitLab issues are code-fixed but remain open with `status::triage` labels:
+
 - **GAP issues (#185-#191):** 5 open, all code-fixed
 - **QA issues (#171-#203):** 24 open, all code-fixed (except #196 which is Won't Do)
 - **PERF issues (#188, #192, #194-#197):** 5 open, all code-fixed
@@ -320,6 +333,7 @@ These should be batch-closed with resolution notes.
 **Date:** 2026-03-22. Adversarial verification of all code changes from Pass 19 gap closure. 4 parallel review agents covering handleAppendEntries decomposition, FileStorage max_snapshot_size, serializeSnapshotMeta OOM handling, leader_id=0 check positioning, memory leak analysis, and rejectAppendEntries correctness.
 
 **0 new security findings.** All 6 focus areas verified clean:
+
 - handleAppendEntries decomposition preserves all security checks in correct order
 - leader_id=0 check positioned before becomeFollower (no state mutation on invalid input)
 - max_snapshot_size defaults safely (u64 cannot be negative; 0 = unlimited by design)
@@ -450,7 +464,7 @@ The following 16+ agent-reported candidates were verified against actual code an
 
 | Rank | Sev | Risk | Finding | Component | CWE | Evidence | Issue | Status |
 |------|-----|------|---------|-----------|-----|----------|-------|--------|
-| 10 | Low | 24 | RPC request handlers accept messages from non-member nodes (asymmetry with response handlers which DO validate) | `src/node.zig` | CWE-20, CWE-345 | `node.zig:640` handleRequestVote, `node.zig:870` handleInstallSnapshot — no membership check; compare response handlers | [#141](https://gitlab.com/devnw/zig/raft/-/issues/141) | Resolved (SEC-0134) |
+| 10 | Low | 24 | RPC request handlers accept messages from non-member nodes (asymmetry with response handlers which DO validate) | `src/node.zig` | CWE-20, CWE-345 | `node.zig:640` handleRequestVote, `node.zig:870` handleInstallSnapshot — no membership check; compare response handlers | [#141](https://gitlab.com/devnw/zig/raft/-/issues/141) | Resolved (SEC-0134). RequestVote (also pre-vote) and InstallSnapshot are processed if a config in the log or in the snapshot names the sender, or if the transport verified it (`RaftNode.stepFrom`, `Sender.verified`), InstallSnapshot also from the leader the node follows in the current term; others are refused. AppendEntries of a valid term are processed from any node, with a warning (SONNY-8470). |
 | 11 | Low | 20 | `ready_state.prev_hard_state` initialized to `HardState.initial` instead of restored hard state — redundant persist on first advance() after restart | `src/node.zig` | CWE-665 | `node.zig:167` uses `st.HardState.initial` instead of `restored_hs` | [#138](https://gitlab.com/devnw/zig/raft/-/issues/138) | Resolved (SEC-0131) |
 | 12 | Low | 16 | Missing `syncDir()` after WAL deletion in zero-remaining compaction path — ghost WAL possible on crash | `src/file_storage.zig` | CWE-662 | `file_storage.zig:594` deleteFile without syncDir; contrast line 672 which does sync | [#139](https://gitlab.com/devnw/zig/raft/-/issues/139) | Resolved (SEC-0132) |
 | 13 | Low | 16 | Pre-vote grant lacks leader lease check for same-term requests — weakened disruption prevention vs etcd/raft | `src/node.zig` | CWE-754 | `node.zig:660-671` no `self.leader_id` check for pre-votes; common case unaffected | [#140](https://gitlab.com/devnw/zig/raft/-/issues/140) | Resolved (SEC-0133) |
@@ -668,7 +682,7 @@ The following 25+ agent-reported candidates were verified against actual code an
 
 | Rank | Sev | Risk | Finding | Component | CWE | Evidence | Issue | Status |
 |------|-----|------|---------|-----------|-----|----------|-------|--------|
-| 4 | Info | 4 | `election_elapsed` u32 tick counter wraps to zero after ~4.3B ticks, permanently disabling election timeout | `src/election.zig` | CWE-190 | `election.zig:66` — `+= 1` wraps; ~136 years at 1ms/tick | [#113](https://gitlab.com/devnw/zig/raft/-/issues/113) | Resolved — replaced `+=` with saturating addition `+|` + unit test (SEC-0106) |
+| 4 | Info | 4 | `election_elapsed` u32 tick counter wraps to zero after ~4.3B ticks, permanently disabling election timeout | `src/election.zig` | CWE-190 | `election.zig:66` — `+= 1` wraps; ~136 years at 1ms/tick | [#113](https://gitlab.com/devnw/zig/raft/-/issues/113) | Resolved — replaced `+=` with saturating addition `+\|` + unit test (SEC-0106) |
 
 ### False Positives Filtered (Pass 11)
 
@@ -776,11 +790,13 @@ The following 25+ agent-reported candidates were verified against actual code an
 ## Security Findings -- Pass 8 (SEC-0071 through SEC-0073) -- All Resolved
 
 3 new findings identified through full re-audit of all 14 source modules with 5 parallel adversarial review agents + direct manual audit. All 12 automated scanners re-run (0 findings). 12+ agent-reported findings verified against actual code and filtered as false positives. Focused on:
+
 - Consistency of checked arithmetic hardening across node.zig (SEC-0070 follow-up)
 - Memory lifecycle of snapshot data loaded at init
 - Protocol correctness of config change propagation to followers and across restarts
 
 **All 3 findings remediated.** Key fixes:
+
 - Applied `std.math.add` for checked overflow at all 6 `+ 1` locations in `node.zig`: `propose()`, `proposeConfigChange()`, `tick()` finalize, `ready()` slice bounds (x2), `becomeLeader()` noop index (SEC-0071)
 - Added `freeSnapshot()` helper to `storage.zig`; `InMemoryStorage.loadSnapshotImpl` now returns heap-allocated copies (consistent with FileStorage); `RaftLog.init` frees snapshot after extracting index/term; `RaftNode.init` loads snapshot once, uses config for MembershipState, then frees (SEC-0072)
 - `RaftNode.init()` restores MembershipState from snapshot config (including joint consensus) when available; `advance()` scans committed entries for `kind == .config` and calls `applyConfig()`; `handleInstallSnapshot()` applies snapshot config to MembershipState on receipt (SEC-0073)
@@ -803,6 +819,7 @@ The following 25+ agent-reported candidates were verified against actual code an
 ## Security Findings -- Pass 7 (SEC-0069 through SEC-0070) -- All Resolved
 
 2 new findings identified through full re-audit of all source modules with 4 parallel adversarial review agents. All 12 automated scanners re-run (0 findings). Focused on:
+
 - Error-path resource management (errdefer completeness in new SEC-0065/0066 code)
 - Consistency of checked arithmetic hardening across codebase
 - Cross-verification of agent-reported findings against actual code (filtered 8+ false positives)
@@ -824,6 +841,7 @@ The following 25+ agent-reported candidates were verified against actual code an
 ## Security Findings -- Pass 6 (SEC-0065 through SEC-0068) -- All Resolved
 
 4 findings identified through full re-audit of all source modules, CI/CD config, build files, and pre-commit configuration. All 12 automated scanners re-run (0 findings). Focused on:
+
 - Crash safety (directory fsync after atomic renames)
 - Concurrent access (file locking)
 - Thread safety (allocator in parallel paths)

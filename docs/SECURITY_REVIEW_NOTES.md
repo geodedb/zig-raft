@@ -36,6 +36,7 @@
 ## Scan Output Locations
 
 All scan outputs written to `/tmp/`:
+
 - `/tmp/gitleaks.json`
 - `/tmp/trufflehog.json`
 - `/tmp/sbom.cdx.json`
@@ -78,6 +79,7 @@ All scan outputs written to `/tmp/`:
 ### Pass 1: Initial Security Review (SEC-0001..SEC-0011)
 
 All 11 findings remediated in-place with code changes and tests. Key fixes:
+
 - BLAKE3 replaced CRC32 for snapshot checksums (SEC-0002)
 - Sender ID validation added to `step()` (SEC-0001)
 - Silent `catch {}` replaced with `try` in `propose()` (SEC-0003)
@@ -91,6 +93,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 
 17 new findings identified through deeper manual review (4 parallel review agents + direct audit).
 **All 17 findings remediated** (15 code fixes, 2 Won't Do). Key fixes:
+
 - Stack buffer overflows in quorum/replication replaced with dynamic allocation (SEC-0012, SEC-0013)
 - Use-after-free in `buildAppendEntries()` fixed by reordering alloc/copy/free (SEC-0014)
 - `ready()` now propagates errors instead of `catch {}` (SEC-0015)
@@ -110,12 +113,14 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 ### Pass 3: Deep Adversarial Review (SEC-0029..SEC-0036)
 
 8 new findings identified through exhaustive line-by-line audit of all 12 source modules, focusing on:
+
 - Error handling completeness and rollback semantics
 - Data-at-rest integrity gaps
 - Protocol-level correctness (snapshot config transfer)
 - Input validation completeness (peer ID dedup)
 
 **All 8 findings filed as GitLab issues (#37-#44). All 8 remediated.** Key fixes:
+
 - Pre-validate serialized config size BEFORE `proposeChange()` to prevent state mutation on rejection (SEC-0029)
 - Added `config: ClusterConfig` to `InstallSnapshot` RPC; `PendingSnapshot` stores owned config copy; assembled snapshot carries correct voter set (SEC-0030)
 - `readEntryAt()` now reads full record including CRC32 footer and verifies on every read (SEC-0031)
@@ -128,6 +133,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 ### Pass 4: Exhaustive Adversarial Review (SEC-0037..SEC-0044)
 
 8 new findings identified through full re-audit of all 14 source modules, CI/CD config, and build files. Automated scanners re-run (all clean). Focused on:
+
 - File I/O error handling and errdefer consistency
 - Documentation accuracy (file format sizes)
 - Data persistence completeness (snapshot config not round-tripped via FileStorage)
@@ -138,6 +144,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 - Protocol correctness (static `config.peers` vs dynamic `membership_state.voters`)
 
 **All 8 findings filed as GitLab issues (#45-#52). All 8 remediated** (7 code fixes, 1 Won't Do). Key fixes:
+
 - Added `errdefer` for `snapshot.meta.tmp` cleanup on write/sync failure (SEC-0037)
 - Updated FileStorage doc comment to reflect actual 20-byte `hard_state` and variable-length `snapshot.meta` formats (SEC-0038)
 - Extended `snapshot.meta` to V3 variable-length format with serialized `ClusterConfig`; round-trips config through `saveSnapshotImpl`/`loadSnapshotImpl`; `compactImpl` preserves cached config; backward-compatible with legacy 16-byte and V2 52-byte formats (SEC-0039)
@@ -151,6 +158,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 ### Pass 5: Deep Review of Pass 1-4 Remediation Code (SEC-0045..SEC-0064)
 
 20 new findings identified through exhaustive adversarial review of the ~1400 lines of security remediation code from Passes 1-4, which constitutes new attack surface. 4 parallel review agents covering: file_storage.zig, node.zig, snapshot.zig+membership.zig, and log+replication+election+quorum+ready+storage+transport. All 8 automated scanners re-run (0 findings). Focus areas:
+
 - State mutation ordering relative to fallible operations (OOM resilience)
 - Memory leak paths on error (errdefer coverage)
 - Integer overflow/underflow in arithmetic from untrusted input
@@ -159,6 +167,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 - Raft protocol compliance (§9.6 pre-vote, joint consensus)
 
 **All 20 findings filed as GitLab issues (#53-#72). All 20 remediated.** Key fixes:
+
 - `finalizeChange` and `proposeChange` reordered: serialize BEFORE mutating state (SEC-0045, SEC-0046)
 - Added `errdefer` in `proposeConfigChange`, `tick`, `receiveChunk`, `buildAppendEntries` for OOM leak prevention (SEC-0047, SEC-0048, SEC-0049, SEC-0059)
 - `std.math.add` for checked overflow in `expected_offset`, V3 meta validation, `maybeUpdate`, `startElection` (SEC-0050, SEC-0054, SEC-0055, SEC-0062)
@@ -177,6 +186,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 4 new findings identified through full re-audit of all source modules, CI/CD config, build files, and pre-commit configuration. All 12 automated scanners re-run (0 findings). Focused on crash safety, concurrent access, thread safety, and supply chain.
 
 **4 findings filed as GitLab issues (#73-#76). 3 remediated, 1 Won't Do.** Key fixes:
+
 - Added `syncDir()` helper using `openat(".", O_DIRECTORY)` + `fsync`; called after every `rename()` in `saveHardStateImpl`, `saveSnapshotImpl`, `compactImpl`, `writeSnapshotMeta`, and recovery path in `loadSnapshotImpl` (SEC-0065)
 - Added exclusive advisory lock via `.lock` file acquired at `init()`, held until `deinit()`; second `init()` on same directory returns `error.WouldBlock`; two new tests added (SEC-0066)
 - Added doc comments to `RaftNode.allocator` field and `RaftNode.init()` documenting thread-safety requirement when spice parallelism is active (SEC-0067)
@@ -185,15 +195,18 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 ### Pass 7: Adversarial Re-audit of Pass 6 Remediation Code (SEC-0069..SEC-0070)
 
 2 new findings identified through full re-audit of all 14 source modules with 4 parallel adversarial review agents. All 12 automated scanners re-run (0 findings). 8+ agent-reported findings verified against actual code and filtered as false positives. Focused on:
+
 - Error-path resource management in new SEC-0065/SEC-0066 code
 - Consistency of checked arithmetic hardening across codebase
 - Vote recording validation (confirmed filtered by quorum check — not a vulnerability)
 
 **2 findings filed as GitLab issues (#77-#78). Both remediated.** Key fixes:
+
 - Added `errdefer` for heap-allocated ArrayLists and WAL file in `FileStorage.init()`; changed `meta.freeConfig()` to `defer` so it runs on both success and error paths (SEC-0069)
 - Applied `std.math.add` for checked overflow at all 4 `+ 1` locations in `ReplicationState.init/resetPeers`, `buildAppendEntries`, and `RaftLog.firstUnstableIndex` (SEC-0070)
 
 **False positives filtered:**
+
 - "Unvalidated vote recording from unknown candidates" — `tallyVotes()` iterates only over `voters` slice, so non-voter votes are never counted in quorum. Not a vulnerability.
 - "Advisory lock can be deleted while held" — Lock scope is operator-error prevention, not adversarial defense. Data directory permissions are consumer responsibility (documented).
 - "Lock fd leak on error path" — `errdefer lock_file.close()` fires correctly before `fs` construction; not a double-close.
@@ -203,16 +216,19 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 ### Pass 8: Adversarial Re-audit of All Source Modules (SEC-0071..SEC-0073)
 
 3 new findings identified through full re-audit of all 14 source modules with 5 parallel adversarial review agents. All 12 automated scanners re-run (0 findings). Focused on:
+
 - Consistency of checked arithmetic hardening across node.zig (SEC-0070 follow-up)
 - Memory lifecycle of snapshot data loaded at init
 - Protocol correctness of config change propagation to followers and across restarts
 
 **3 findings filed as GitLab issues (#79-#81). All 3 remediated.** Key fixes:
+
 - Applied `std.math.add` for checked overflow at all 6 `+ 1` locations in `node.zig`: `propose()`, `proposeConfigChange()`, `tick()`, `ready()` (x2), `becomeLeader()` (SEC-0071)
 - Added `freeSnapshot()` helper to `storage.zig`; `InMemoryStorage.loadSnapshotImpl` returns heap copies; `RaftLog.init` frees snapshot after extracting metadata; `RaftNode.init` uses snapshot config for MembershipState then frees (SEC-0072)
 - `RaftNode.init()` restores MembershipState from snapshot config; `advance()` scans committed config entries and calls `applyConfig()`; `handleInstallSnapshot()` applies snapshot config on receipt (SEC-0073)
 
 **False positives filtered (5 agents, 12+ agent-reported findings verified against actual code):**
+
 - "Cross-set voter overlap in joint consensus config" — In Raft §6, a node CAN legitimately be in both old and new voter sets during joint consensus. Not a validation gap.
 - "Missing errdefer for owned_voters_outgoing in receiveChunk" — After `toOwnedSlice()`, next operation is struct literal construction (infallible). No fallible operation between assignment and return.
 - "Unvalidated vote recording from unknown candidates" — `tallyVotes()` iterates only over `voters` slice, so non-voter votes are never counted in quorum. Not a vulnerability. (Same as Pass 7.)
@@ -228,6 +244,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 ### Pass 9: Full Codebase-Wide Adversarial Review (SEC-0074..SEC-0097)
 
 24 new findings identified through exhaustive adversarial review with 6 parallel agents covering all source modules, tests, CI/CD, and configs. All 12 automated scanners re-run (0 findings). Focus areas:
+
 - Protocol correctness: snapshot response handling, config change replication, HardState restoration
 - Memory safety: uninitialized frees, leak-on-mid-loop-failure, borrowed slice lifetimes
 - Receiver-side validation: entry count/size limits, vote recording, conflict_index validation
@@ -235,6 +252,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 - Test infrastructure: leak detection blind spots, invariant checker completeness
 
 **24 findings filed as GitLab issues (#82-#105). All open.** Key findings:
+
 - `handleInstallSnapshotResponse` ignores `msg.success`, never updates peer progress — infinite snapshot loop (SEC-0074)
 - `replication_state.peers` never updated after config changes — new voters unreachable, minority commit possible (SEC-0075)
 - `maybeDecrTo` allows forward jump of `next_index` — malicious follower can halt replication (SEC-0076)
@@ -266,6 +284,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 4 new findings identified through exhaustive adversarial review with 5 parallel agents covering all 14 source modules, all test files, CI/CD config, build files, and pre-commit config. All 12 automated scanners re-run (0 findings). 30+ agent-reported findings verified against actual code; 26+ filtered as false positives or duplicates of existing findings (Passes 1-9).
 
 **4 findings filed as GitLab issues (#106-#109). All resolved.** Key findings:
+
 - `receiveChunk()` accepts `last_included_term=0` — added term=0 validation + unit test (SEC-0098, resolved)
 - `handleInstallSnapshot()` bypasses validation — added `applySnapshotConfig()` in `membership.zig` with full validation (SEC-0099, resolved)
 - `Config.validate()` minimum chunk size raised to 1024 bytes + unit test (SEC-0100, resolved)
@@ -288,6 +307,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 | snyk | N/A (not installed) | Skipped |
 
 **False positives filtered (26+):**
+
 - "Out-of-bounds slice in maybeAppend" — offset = loop index `i`, always `< entries.len` by construction
 - "Leader commit term not validated in followers" — correct Raft §5.3 behavior
 - "Double-voting race in startElection" — Ready-State pattern; consumer persists hard state
@@ -310,6 +330,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 4 new findings identified through deep manual adversarial review with 5 parallel agents. Focus on error-path state consistency, integer overflow in accumulation patterns, and initialization ordering. All 12 automated scanners re-run (0 findings). 5+ agent-reported findings verified and filtered as false positives.
 
 **4 findings filed as GitLab issues (#110-#113). All resolved.** Key findings:
+
 - `becomeLeader()` deferred role assignment until after all fallible operations (SEC-0103, resolved)
 - `buildEntries()` `total_bytes` now uses `std.math.add` checked addition (SEC-0104, resolved)
 - `FileStorage.init()` added `errdefer` rollback between sequential `appendSlice` calls (SEC-0105, resolved)
@@ -332,6 +353,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 | snyk | N/A (not installed) | Skipped |
 
 **False positives filtered (5+):**
+
 - "WAL wal_end u64 overflow" — requires ~18 exabytes of WAL data, not reachable
 - "WAL recovery offset + total_record_size overflow" — bounded by actual file_size
 - "Snapshot @intCast(offset) truncation" — usize-to-u64 is identity or widening cast
@@ -343,6 +365,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 2 new findings identified through deep manual adversarial review with 5 parallel agents. Focus on memory safety in error paths and resource exhaustion via unbounded inputs. 7 automated scanners re-run (0 findings). 8+ agent-reported findings verified and filtered as false positives.
 
 **2 findings filed as GitLab issues (#114-#115). All resolved.** Key findings:
+
 - `receiveChunk()` use-after-free: freed pending snapshot not nulled before fallible `validateSnapshotConfig()` (SEC-0107, CRITICAL, resolved)
 - `validateSnapshotConfig()` unbounded voter count: no limit on voter set size enables O(n²) CPU DoS and unbounded memory alloc (SEC-0108, LOW, resolved)
 
@@ -359,6 +382,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 | semgrep | 1.150.0 | 0 findings (81 rules, 44 files) |
 
 **False positives filtered (8+):**
+
 - "Quorum `committedForSet` off-by-one at `buf[n/2]`" — math correct for all cluster sizes
 - "log.zig `slice()` bounds wraparound" — properly bounded by checks at lines 104, 107, 121
 - "InMemoryStorage `entriesImpl` missing index validation" — line 159 catches OOB
@@ -373,6 +397,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 2 new findings identified through exhaustive adversarial review with 5 parallel agents covering all 14 source modules, tests, CI/CD, and configs. Focus on state mutation ordering (SEC-0084 pattern) and Raft §6 joint consensus invariants. 7 automated scanners re-run (0 findings). 6 agent-reported findings verified and filtered as false positives.
 
 **2 findings filed as GitLab issues (#116-#117). All resolved.** Key findings:
+
 - `FileStorage.compactImpl()` mutates `snapshot_term`/`snapshot_index` before fallible `writeSnapshotMeta()` — same SEC-0084 pattern missed in FileStorage (SEC-0109, MEDIUM, resolved)
 - `validateSnapshotConfig()` and `applySnapshotConfig()` accept `is_joint=true` with empty `voters_outgoing` — inconsistent joint consensus state (SEC-0110, LOW, resolved)
 
@@ -389,6 +414,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 | semgrep | 1.150.0 | 0 findings (81 rules, 44 files) |
 
 **False positives filtered (6):**
+
 - "Missing leader validation in AppendEntries" — Raft protocol uses term-based acceptance, not membership verification
 - "Race condition in ReplicationState" — spice parallelism is read-only per design
 - "Unbounded slice in `truncateUnstable()`" — `keep` clamped by construction
@@ -401,6 +427,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 8 new findings identified through exhaustive adversarial review with 5 parallel agents. Focus on state mutation ordering, error-path resource management, protocol correctness, and vtable consistency. 7 automated scanners re-run (0 findings). 20+ agent-reported findings verified and filtered as false positives or Won't Do duplicates.
 
 **8 findings filed as GitLab issues (#118-#125). All resolved.** Key findings:
+
 - `applyConfig()` missing is_joint/voters_outgoing consistency check — SEC-0110 gap (SEC-0111, MEDIUM)
 - `pending_config_change`/`pending_config_index` not reset on snapshot application — blocks future config changes (SEC-0112, MEDIUM)
 - `handleInstallSnapshotResponse` uses stale `snapshot_state.snapshot_index` — can inflate match_index (SEC-0113, MEDIUM)
@@ -424,6 +451,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 | checkov | 3.2.499 | 10 passed, 0 failed |
 
 **False positives filtered (20+):**
+
 - "handleAppendEntries calls becomeFollower before entry validation" — correct Raft behavior per Figure 2
 - "Shallow @memcpy in log.slice() creates dangling data pointers" — by design, same as etcd/raft
 - "committed_entries in Ready are borrowed slices" — consumer loop protocol documented
@@ -444,6 +472,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 3 new findings identified through exhaustive adversarial review with 5 parallel agents. Focus on protocol-level safety properties (Election Safety, joint consensus liveness), response handler correctness, and CI config scanning coverage. 8 automated scanners re-run (0 findings). 30+ agent-reported findings verified; 27+ filtered as false positives or Won't Do duplicates.
 
 **3 findings filed as GitLab issues (#126-#128). All resolved.** Key findings:
+
 - Response handlers accept stale-term votes/acks — Election Safety violation via phantom votes (SEC-0119, CRITICAL)
 - `pending_config_index` not tracked on follower config application — joint consensus deadlock on leader failover (SEC-0120, CRITICAL)
 - Gitleaks allowlist unanchored regex suppresses `.gitlab-ci.yml` scanning (SEC-0121, LOW)
@@ -462,6 +491,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 | checkov | 3.2.499 | 10 passed, 0 failed |
 
 **False positives filtered (27+):**
+
 - "Shallow @memcpy creates dangling data pointers" — by design, consumer loop protocol (duplicate of Pass 14)
 - "Use-after-free in ReadyState after advance()" — by design, sequential consumer loop (duplicate of Pass 14)
 - "buildAppendEntries shallow copy after free" — ownership follows Ready lifecycle (duplicate of Pass 14)
@@ -486,6 +516,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 15 new findings identified through exhaustive adversarial review with 5 parallel agents covering protocol safety, storage/crash safety, transport/RPC validation, CI/CD/supply chain, and memory safety/API misuse. 8 automated scanners re-run (0 findings). 40+ agent-reported findings verified against code; 25+ filtered as false positives or duplicates.
 
 **15 findings filed as GitLab issues (#129-#143). All resolved.** Key findings:
+
 - `handleInstallSnapshot` leaks snapshot data/config on `applySnapshotConfig()` failure (SEC-0122, HIGH)
 - Joint-consensus snapshot doesn't set `pending_config_index` — extends SEC-0120 to snapshot path (SEC-0123, HIGH)
 - `RaftLog.append()` leaks `data_copy` on OOM + no batch rollback (SEC-0124, MEDIUM)
@@ -498,7 +529,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 - `ready_state.prev_hard_state` not restored from persisted state (SEC-0131, LOW)
 - Missing `syncDir()` after WAL deletion in compaction (SEC-0132, LOW)
 - Pre-vote lacks leader lease check (SEC-0133, LOW)
-- RPC request handlers don't validate sender membership (SEC-0134, LOW)
+- RPC request handlers don't validate sender membership (SEC-0134, LOW). Updated by SONNY-8470: see the note under Pass 18
 - RPC handlers accept `leader_id/candidate_id == 0` (SEC-0135, LOW)
 - No `workflow:rules` restricting CI pipeline execution (SEC-0136, LOW)
 
@@ -522,6 +553,7 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 7 new findings identified through exhaustive adversarial review with 8 parallel agents covering protocol safety, memory safety, storage/crash safety, transport/DoS, and CI/CD/supply chain. 12 automated scanners re-run (0 findings). 20+ agent-reported findings verified against code; 16+ filtered as false positives or duplicates. Focused on: caller-level state mutation ordering (beyond SEC-0045/SEC-0046 internal fixes), memory lifecycle for outbound message payloads, integer arithmetic completeness, snapshot validation gaps, crash-safety durability, and config validation consistency.
 
 **7 findings filed as GitLab issues (#164-#170). All remediated.** Key findings and fixes:
+
 - SEC-0139 (HIGH): `tick/finalizeChange` premature finalization — **Fix:** Split `finalizeChange()` into prepare+commit; `commitFinalizeChange()` called after `log.append()` succeeds; errdefer rollback on OOM
 - SEC-0140 (MEDIUM): Memory leak: `buildAppendEntries` entries slice never freed — **Fix:** Added `freeAppendEntriesPayload()` after every `sendMsg` of AE messages; all 3 transport impls deep-copy entries before queuing
 - SEC-0138 (MEDIUM): `proposeConfigChange` membership corruption on OOM — **Fix:** Split `proposeChange()` into prepare+commit; `errdefer rollbackProposeChange()`; `commitProposeChange()` after `log.append()`
@@ -573,6 +605,8 @@ All 11 findings remediated in-place with code changes and tests. Key fixes:
 **Manual review:** 0 new security findings. All 142 prior findings (SEC-0001 through SEC-0143) confirmed resolved or Won't Do.
 
 **Quality note:** QA-023b (handleAppendEntries at `node.zig:857` lacks non-member sender check) flagged as a quality finding with `confidence::suspected`. handleRequestVote and handleInstallSnapshot check membership per SEC-0134, but handleAppendEntries does not. This is consistent with the Raft protocol design: followers MUST accept AppendEntries from any leader with a valid term (term-based leader legitimacy). Previously documented as a false positive in Pass 17. Tracked as a quality/protocol-analysis item, not a security finding.
+
+**Update to SEC-0134 and QA-023b (SONNY-8470):** The newest config need not name a server whose requests a node must process (Raft §6), so the check of SEC-0134 against that config alone was too narrow. QA-023b stays by design: a new node, or one away for long, learns the current config from the AppendEntries of a leader it does not know. RequestVote (also pre-vote) and InstallSnapshot are processed if a config in the log or in the snapshot names the sender, or if the transport verified it (`RaftNode.stepFrom`, `Sender.verified`), InstallSnapshot also from the leader the node follows in the current term; others are refused. AppendEntries of a valid term are processed from any node, with a warning (SONNY-8470). Only votes of voters of the current config count. A node that leads, or heard from a leader within the shortest election timeout, refuses votes and pre-votes without changing its term. `step(from, msg)` passes the sender as not verified; a transport may set `verified` only if it checked the node ID against credentials of that node, which a secret shared by the cluster does not do.
 
 ---
 

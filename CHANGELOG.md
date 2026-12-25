@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The active config (`RaftNode.membership_state`) is that of the newest config entry in the log, committed or not, on followers too; before, followers changed it when they applied the entry. It is worked out again when entries are replaced, a snapshot is installed, or the node restarts. A snapshot carries the config at its own index. The formats on disk and on the wire are unchanged (SONNY-8470).
 - `FileStorage.init` syncs the log and the directories it opens (SONNY-8470).
 - `proposeConfigChange` returns `error.InvalidData` for no voters or more than 255 (SONNY-8470).
+- RequestVote and InstallSnapshot from a node the newest config does not name are processed if another config in the log or the snapshot names it, or if the transport verified it; InstallSnapshot also from the leader the node follows in the current term. AppendEntries of a valid term are processed as before (SONNY-8470).
+- A node that leads, or heard from a leader within the shortest election timeout, refuses votes and keeps its term (Raft §6) (SONNY-8470).
+
+### Added
+
+- `RaftNode.stepFrom(sender, msg)` and `Sender`, whose `verified` says that the transport tied the node ID to credentials of that very node (a token shared by the cluster is not enough); `step(from, msg)` is the same with `verified = false`. The formats on disk and on the wire are unchanged (SONNY-8470).
 
 ### Fixed
 
