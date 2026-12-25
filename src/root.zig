@@ -84,4 +84,5 @@ test {
     _ = @import("sonny6666_install_test.zig");
     _ = @import("sonny8470_test.zig");
     _ = @import("sonny8470_cluster_test.zig");
+    _ = @import("sonny8470_config_test.zig");
 }

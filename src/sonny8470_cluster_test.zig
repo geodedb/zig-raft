@@ -429,3 +429,7 @@ test "SONNY-8470: random schedules lose no committed entry (snapshots received i
 test "SONNY-8470: random schedules lose no committed entry (snapshots received into files)" {
     try runSeeds(.{ .staged = true });
 }
+
+test "SONNY-8470: random schedules with config changes lose no committed entry" {
+    try runSeeds(.{ .staged = true, .nodes = 6, .steps = 3000, .config_changes = true });
+}
