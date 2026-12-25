@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Make no membership change until every node of the cluster runs this version: older nodes count a new config from another moment on (SONNY-8470).
+
 ### Changed
 
 - The active config (`RaftNode.membership_state`) is that of the newest config entry in the log, committed or not, on followers too; before, followers changed it when they applied the entry. It is worked out again when entries are replaced, a snapshot is installed, or the node restarts. A snapshot carries the config at its own index. The formats on disk and on the wire are unchanged (SONNY-8470).
@@ -14,9 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `proposeConfigChange` returns `error.InvalidData` for no voters or more than 255 (SONNY-8470).
 - RequestVote and InstallSnapshot from a node the newest config does not name are processed if another config in the log or the snapshot names it, or if the transport verified it; InstallSnapshot also from the leader the node follows in the current term. AppendEntries of a valid term are processed as before (SONNY-8470).
 - A node that leads, or heard from a leader within the shortest election timeout, refuses votes and keeps its term (Raft §6) (SONNY-8470).
+- `reportSnapshot` returns `error.SnapshotOutOfDate` if the log is already compacted to or past the applied index (SONNY-8470).
+- `advanceApply` returns `error.ReadyNotPersisted` unless `advancePersist` succeeded for this Ready (SONNY-8470).
+- One Ready carries about 16 MiB of committed entries, or 64 Ki of them; the rest follows in the next ones (SONNY-8470).
+- An entry is limited by `max_bytes_per_msg` and by what the storage can hold (16 MiB for `FileStorage`) as well as by `max_entry_size`; `error.EntryTooLarge` otherwise (SONNY-8470).
+- `FileStorage` refuses to append after a gap (`error.LogGap`), and returns `error.LogCorrupted` for a log it can read only in part. `entries` no longer opens a log that a failed write closed; `prepareReads` and the next append do (SONNY-8470).
 
 ### Added
 
+- `Config.joining` (default off) for a node added to a running cluster: it does not campaign until a config from the cluster names it, also after a restart. Every node added to a running cluster has to use it. A node that starts empty without it and without `peers` logs a warning (SONNY-8470).
+- `RaftNode.reportSnapshotAt(index, data)` saves a snapshot of the state at the index the caller states (SONNY-8470).
+- Optional `Storage.VTable` entries `prepareReads` and `maxEntrySize` (null: as before) (SONNY-8470).
 - `RaftNode.stepFrom(sender, msg)` and `Sender`, whose `verified` says that the transport tied the node ID to credentials of that very node (a token shared by the cluster is not enough); `step(from, msg)` is the same with `verified = false`. The formats on disk and on the wire are unchanged (SONNY-8470).
 
 ### Fixed

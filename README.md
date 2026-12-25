@@ -82,6 +82,31 @@ copy its entries with `raft.dupeEntries` (data included) and free them with
 `raft.freeEntries`. `Storage.entries` and `RaftLog.slice` hand out entries
 whose slice and data the caller owns (`raft.freeEntries`).
 
+## Adding a node to a running cluster
+
+Start every node that is added to a running cluster with `Config.joining`,
+then call `proposeConfigChange` on the leader with the new list of voters:
+
+```zig
+var node = try raft.RaftNode.init(allocator, .{
+    .id = 4,
+    .peers = &.{},
+    .joining = true,
+}, storage.storage());
+```
+
+Such a node does not campaign until a config from the cluster names it, also
+after a restart. Keep the option set until the node has joined; it changes
+nothing after that. Without it, a node with no `peers` elects itself, and the
+entries it commits conflict with those of the cluster.
+
+Make no membership change until every node runs the same version of this
+library.
+
+The node IDs in messages are what the transport reports. The check of who may
+send InstallSnapshot is no protection unless the transport authenticates its
+peers.
+
 ## Large snapshots without holding the node lock
 
 A consumer that serialises calls into `RaftNode` with a lock holds it
