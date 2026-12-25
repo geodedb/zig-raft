@@ -15,6 +15,8 @@ const ready_mod = @import("ready.zig");
 const RaftNode = node_mod.RaftNode;
 
 pub const MAX_NODES = 3;
+/// The router serves larger clusters too (sonny8470_cluster_test.zig).
+const MAX_ROUTED = 6;
 
 pub const Envelope = struct {
     from: u64,
@@ -34,9 +36,9 @@ pub const SentChunk = struct {
 pub const Router = struct {
     allocator: std.mem.Allocator,
     queue: std.ArrayList(Envelope) = .empty,
-    endpoints: [MAX_NODES + 1]Endpoint = undefined,
+    endpoints: [MAX_ROUTED + 1]Endpoint = undefined,
     /// Messages to or from an isolated node are dropped.
-    isolated: [MAX_NODES + 1]bool = .{false} ** (MAX_NODES + 1),
+    isolated: [MAX_ROUTED + 1]bool = .{false} ** (MAX_ROUTED + 1),
     /// Return true to drop the message.
     drop: ?*const fn (ctx: *anyopaque, env: Envelope) bool = null,
     drop_ctx: *anyopaque = undefined,
@@ -87,7 +89,7 @@ pub const Router = struct {
     }
 
     fn dropped(self: *Router, env: Envelope) bool {
-        if (env.to > MAX_NODES or env.from > MAX_NODES) return true;
+        if (env.to > MAX_ROUTED or env.from > MAX_ROUTED) return true;
         if (self.isolated[env.to] or self.isolated[env.from]) return true;
         if (self.drop) |f| return f(self.drop_ctx, env);
         return false;
