@@ -632,6 +632,17 @@ pub const RaftNode = struct {
         return mem.isVoter(cfg, id);
     }
 
+    /// Whether this node leads, or heard from a leader within the shortest
+    /// election timeout. It then answers no request for a vote with a grant
+    /// or a new term (Raft §6), so that a removed node cannot depose a leader.
+    fn hasLiveLeader(self: *const RaftNode) bool {
+        return switch (self.role) {
+            .leader => true,
+            .candidate => false,
+            .follower => self.leader_id != null and self.election_state.election_elapsed < self.election_state.election_tick,
+        };
+    }
+
     /// `stepFrom` for a sender the transport did not verify.
     pub fn step(self: *RaftNode, from: u64, msg: rpc.Message) !void {
         return self.stepFrom(.{ .id = from }, msg);
@@ -1216,6 +1227,17 @@ pub const RaftNode = struct {
         // Reject messages from node ID 0 — invalid sender (SEC-0135).
         if (msg.candidate_id == 0) return;
 
+        // A node with a live leader neither grants a vote nor takes over the
+        // term.
+        if (self.hasLiveLeader()) {
+            self.sendAfterPersist(msg.candidate_id, rpc.Message{ .request_vote_response = .{
+                .term = self.current_term,
+                .vote_granted = false,
+                .pre_vote = msg.pre_vote,
+            } });
+            return;
+        }
+
         // If msg.term > current_term and not a pre-vote, step down.
         if (msg.term > self.current_term and !msg.pre_vote) {
             self.becomeFollower(msg.term, null);
@@ -1234,19 +1256,10 @@ pub const RaftNode = struct {
             return;
         }
 
-        // Leaders must NOT grant pre-votes to prevent disruptive re-elections
-        // from partitioned nodes (Raft §9.6, SEC-0061).
         // Followers/candidates with a known leader also reject pre-votes
-        // for same-term requests to prevent disruption (SEC-0133).
+        // for same-term requests to prevent disruption (SEC-0133). Leaders
+        // rejected them above (Raft §9.6, SEC-0061).
         if (msg.pre_vote) {
-            if (self.role == .leader) {
-                self.sendAfterPersist(msg.candidate_id, rpc.Message{ .request_vote_response = .{
-                    .term = self.current_term,
-                    .vote_granted = false,
-                    .pre_vote = true,
-                } });
-                return;
-            }
             if (self.leader_id != null and msg.term <= self.current_term) {
                 self.sendAfterPersist(msg.candidate_id, rpc.Message{ .request_vote_response = .{
                     .term = self.current_term,
