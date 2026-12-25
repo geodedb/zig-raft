@@ -1510,6 +1510,8 @@ pub const RaftNode = struct {
             // would leave the peer without a sendable next index.
             if (msg.match_index > self.log.lastIndex()) return;
             _ = progress.maybeUpdate(msg.match_index);
+            // It holds what the snapshot in flight would bring it.
+            if (msg.match_index >= progress.pending_snapshot_index) progress.snapshotDone();
             self.maybeCommit();
         } else {
             // A rejection carries the rejected prev_log_index in match_index
@@ -1785,12 +1787,7 @@ pub const RaftNode = struct {
             _ = progress.maybeUpdate(acked);
             // An ack of an older snapshot than the one in flight leaves it
             // in flight.
-            if (msg.last_index == 0 or msg.last_index >= progress.pending_snapshot_index) {
-                progress.pending_snapshot_index = 0;
-                progress.pending_snapshot_ticks = 0;
-                progress.snapshot_refusals = 0;
-                progress.snapshot_resume_offset = 0;
-            }
+            if (msg.last_index == 0 or msg.last_index >= progress.pending_snapshot_index) progress.snapshotDone();
             self.maybeCommit();
         } else if (progress.pending_snapshot_index != 0 and msg.last_index != 0 and
             msg.last_index == progress.pending_snapshot_index)

@@ -32,6 +32,14 @@ pub const PeerProgress = struct {
     /// sends it whole (SONNY-6652).
     snapshot_resume_offset: u64 = 0,
 
+    /// No snapshot is in flight to this peer any more.
+    pub fn snapshotDone(self: *PeerProgress) void {
+        self.pending_snapshot_index = 0;
+        self.pending_snapshot_ticks = 0;
+        self.snapshot_refusals = 0;
+        self.snapshot_resume_offset = 0;
+    }
+
     /// Heartbeat rounds to wait before re-sending the in-flight snapshot:
     /// `base` while it was not refused, then `base << refusals`, at most
     /// `max` (SONNY-6636).
