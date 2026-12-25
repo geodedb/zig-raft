@@ -842,10 +842,10 @@ pub const RaftNode = struct {
                 // change) must not campaign (etcd `promotable`): peers still
                 // in the joint config would elect it, and its first act as
                 // leader is to step down again, starving the real voters.
-                if (!try self.mayLead(self.id)) {
-                    self.election_state.resetElectionElapsed();
-                    return;
-                }
+                // The timer stays expired until a leader is heard from: set
+                // back, it made a leader that is gone look alive, and this
+                // node refused its vote (`hasLiveLeader`, SONNY-8470).
+                if (!try self.mayLead(self.id)) return;
                 // RC-B it.2: a candidate whose election just timed out made no
                 // progress this round (no win → would still be a candidate; a
                 // win or a higher-term message resets the counter via
