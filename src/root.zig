@@ -48,6 +48,7 @@ else
 pub const RaftNode = node.RaftNode;
 pub const Config = node.Config;
 pub const Stats = node.Stats;
+pub const Sender = node.Sender;
 pub const Ready = ready.Ready;
 pub const SnapshotSend = ready.SnapshotSend;
 pub const SnapshotPoint = node.SnapshotPoint;

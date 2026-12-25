@@ -15,7 +15,10 @@ const rpc = @import("rpc.zig");
 /// The `from` parameter passed to `RaftNode.step()` is validated against the
 /// message's internal sender ID, but this only detects misrouting — it cannot
 /// prevent a malicious node from crafting messages with arbitrary sender fields.
-/// Peer authentication at the transport layer is the only defense.
+/// Peer authentication at the transport layer is the only defense. A transport
+/// that ties the node ID to credentials of that very node says so with
+/// `RaftNode.stepFrom` and `Sender.verified`; a token shared by the cluster
+/// is not enough for that.
 pub const Transport = struct {
     ptr: *anyopaque,
     vtable: *const VTable,

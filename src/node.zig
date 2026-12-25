@@ -173,6 +173,16 @@ pub const Stats = struct {
     candidate_demotions: u64 = 0,
 };
 
+/// Who sent a message, as far as the transport knows.
+pub const Sender = struct {
+    id: u64,
+    /// Set this only if the transport tied `id` to credentials of that very
+    /// node, for example a certificate issued to it, and checked them for this
+    /// message. A token or key that all nodes share is not enough: whoever
+    /// holds it can give any ID.
+    verified: bool = false,
+};
+
 pub const RaftNode = struct {
     id: u64,
     role: st.Role,
@@ -622,14 +632,24 @@ pub const RaftNode = struct {
         return mem.isVoter(cfg, id);
     }
 
+    /// `stepFrom` for a sender the transport did not verify.
+    pub fn step(self: *RaftNode, from: u64, msg: rpc.Message) !void {
+        return self.stepFrom(.{ .id = from }, msg);
+    }
+
     /// Process an inbound RPC message from another node.
     ///
     /// NOTE: This library validates that `from` matches the sender ID
     /// embedded in messages (e.g. candidate_id, leader_id) where applicable.
-    /// However, the `from` parameter itself is supplied by the transport layer.
+    /// However, `sender` itself is supplied by the transport layer.
     /// Transport implementations MUST authenticate peers (e.g. via mTLS or
     /// HMAC-signed messages) to prevent impersonation attacks.
-    pub fn step(self: *RaftNode, from: u64, msg: rpc.Message) !void {
+    ///
+    /// A RequestVote from a node that no config held here names is processed
+    /// only if `sender.verified`; an InstallSnapshot also if this node follows
+    /// the sender in the current term (SEC-0134).
+    pub fn stepFrom(self: *RaftNode, sender: Sender, msg: rpc.Message) !void {
+        const from = sender.id;
 
         // Validate that the transport-provided sender matches the message's
         // internal sender field to prevent spoofed/misrouted messages.
