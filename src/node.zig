@@ -1256,8 +1256,11 @@ pub const RaftNode = struct {
             self.election_state.resetElectionTimeout();
         }
 
+        // A pre-vote leaves this node's term alone, but with a lower term than
+        // the candidate's (one below the term asked for) the answer was
+        // dropped as stale (SONNY-8470).
         const response = rpc.Message{ .request_vote_response = .{
-            .term = self.current_term,
+            .term = if (msg.pre_vote) @max(self.current_term, msg.term -| 1) else self.current_term,
             .vote_granted = should_grant,
             .pre_vote = msg.pre_vote,
         } };
