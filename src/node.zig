@@ -1891,14 +1891,14 @@ pub const RaftNode = struct {
             // holds only committed entries, which this leader's log holds
             // too (Leader Completeness), so that index matches; it is capped
             // at lastIndex all the same. A follower on raft <= 0.2.4 reports
-            // nothing: use log.snapshot_index (persisted) rather than
-            // snapshot_state.snapshot_index, which may have advanced since
-            // the snapshot was sent (SEC-0113).
+            // nothing: it holds the snapshot in flight. This node's own may
+            // have advanced since that was sent (SEC-0113, SONNY-8470); with
+            // none in flight the ack says nothing.
             //
             // maybeUpdate is forward-only, so a late/duplicate ack can never
             // regress next_index (SEC-0113); clearing pending lets the driver
             // resume normal AppendEntries replication for forward progress.
-            const acked = if (msg.last_index != 0) @min(msg.last_index, self.log.lastIndex()) else self.log.snapshot_index;
+            const acked = if (msg.last_index != 0) @min(msg.last_index, self.log.lastIndex()) else progress.pending_snapshot_index;
             _ = progress.maybeUpdate(acked);
             // An ack of an older snapshot than the one in flight leaves it
             // in flight.
