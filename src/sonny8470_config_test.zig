@@ -544,6 +544,17 @@ const Trio = struct {
         self.router.deinit();
     }
 
+    /// Stop node 3 and start it again from its files.
+    fn restartThird(self: *Trio, cfg: node_mod.Config) !void {
+        self.nodes[3].deinit();
+        self.files.deinit();
+        self.files = try fstg.FileStorage.init(alloc, self.path);
+        var c = cfg;
+        c.rng_seed = 3;
+        self.nodes[3] = try RaftNode.init(alloc, c, self.files.storage());
+        self.nodes[3].setTransport(self.router.transport(3));
+    }
+
     fn tickAll(self: *Trio) !void {
         for (1..4) |id| try self.cluster.tick(id);
     }
@@ -584,6 +595,80 @@ test "SONNY-8470: a new node, or one with an old config, catches up from a leade
         }
     };
 }
+
+test "SONNY-8470: a joining node does not campaign before the cluster names it, and then does" {
+    for ([_]bool{ false, true }) |pre_vote| for ([_][]const u64{ &.{}, &.{ 1, 2 } }) |peers| for ([_]bool{ false, true }) |compacted| {
+        const third: node_mod.Config = .{ .id = 3, .peers = peers, .pre_vote = pre_vote, .joining = true };
+        var t: Trio = undefined;
+        try t.init(.{
+            .{ .id = 1, .peers = &.{2}, .pre_vote = pre_vote },
+            .{ .id = 2, .peers = &.{1}, .pre_vote = pre_vote },
+            third,
+        });
+        defer t.deinit();
+        try t.cluster.electOne();
+        try t.cluster.proposeMany(5);
+        if (compacted) for (t.nodes[1..3]) |*n| try n.reportSnapshot("state");
+
+        // Many election timeouts, before and after a restart.
+        const n = &t.nodes[3];
+        for (0..2) |_| {
+            for (0..200) |_| {
+                try t.cluster.tick(3);
+                try testing.expectEqual(state.Role.follower, n.role);
+            }
+            try testing.expectEqual(@as(u64, 0), n.current_term);
+            try testing.expectEqual(@as(u64, 0), n.log.lastIndex());
+            try testing.expectEqual(@as(u64, 0), n.stats().elections_started);
+            try t.restartThird(third);
+        }
+
+        try t.nodes[1].proposeConfigChange(&.{ 1, 2, 3 });
+        try t.cluster.settle();
+        for (0..60) |_| try t.tickAll();
+        try testing.expectEqual(state.Role.leader, t.nodes[1].role);
+        try testing.expectEqual(t.nodes[1].log.lastIndex(), n.log.applied);
+        try testing.expectEqual(@as(usize, 3), n.membership_state.voters.items.len);
+
+        // It takes part in elections like the others now, with the option
+        // still set.
+        try t.restartThird(third);
+        t.router.isolated[1] = true;
+        for (0..400) |_| for (2..4) |id| {
+            if (t.nodes[2].role != .leader and n.role != .leader) try t.cluster.tick(id);
+        };
+        try testing.expect(n.role == .leader or t.nodes[2].role == .leader);
+        // And it can win one, once node 2 no longer hears from a leader.
+        for (0..400) |_| if (n.role != .leader) {
+            t.nodes[2].election_state.election_elapsed = t.nodes[2].election_state.election_tick;
+            try t.cluster.tick(3);
+        };
+        try testing.expect(n.stats().elections_started > 0);
+    };
+}
+
+test "SONNY-8470: a joining node whose config entry is replaced waits again" {
+    var ms = stg.InMemoryStorage.init(alloc);
+    defer ms.deinit();
+    var n = try RaftNode.init(alloc, .{ .id = 2, .peers = &.{}, .joining = true, .pre_vote = false }, ms.storage());
+    defer n.deinit();
+    const data = try mem.MembershipState.serializeConfig(alloc, joint_adding);
+    defer alloc.free(data);
+    for ([_]rpc.Entry{
+        .{ .index = 1, .term = 1, .kind = .config, .data = data },
+        .{ .index = 1, .term = 2, .kind = .normal, .data = "payload" },
+    }) |e| {
+        try n.step(1, .{ .append_entries = .{ .term = e.term, .leader_id = 1, .prev_log_index = 0, .prev_log_term = 0, .entries = &.{e}, .leader_commit = 0 } });
+        const cfg = n.membership_state.config();
+        try testing.expectEqual(e.kind == .config, std.mem.indexOfScalar(u64, cfg.voters, 2) != null);
+    }
+    _ = try n.ready();
+    try n.advance();
+    for (0..200) |_| try n.tick(null);
+    try testing.expectEqual(@as(u64, 0), n.stats().elections_started);
+}
+
+const joint_adding: rpc.ClusterConfig = .{ .voters = &.{ 1, 2, 3 }, .voters_outgoing = &.{ 1, 3 }, .is_joint = true };
 
 test "SONNY-8470: the others elect a leader after the first one stops, whatever their timeouts" {
     for ([_][2]u32{ .{ 10, 10 }, .{ 10, 50 }, .{ 50, 10 } }) |ticks| for ([_]bool{ false, true }) |pre_vote| {

@@ -174,6 +174,14 @@ pub const MembershipState = struct {
         self.pending_config_change = parsed.is_joint;
     }
 
+    /// No voters: a joining node that knows none yet.
+    pub fn clear(self: *MembershipState) void {
+        self.voters.clearRetainingCapacity();
+        self.voters_outgoing.clearRetainingCapacity();
+        self.is_joint = false;
+        self.pending_config_change = false;
+    }
+
     /// error.InvalidData unless `applyConfig` would accept `data`.
     pub fn validateConfig(allocator: std.mem.Allocator, data: []const u8) !void {
         var parsed = try parseConfig(allocator, data);

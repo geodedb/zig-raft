@@ -123,6 +123,13 @@ pub const Config = struct {
     /// written whole inside `advancePersist()`, as before. With a storage
     /// that cannot stage (InMemoryStorage) the chunks are kept in memory.
     stage_received_snapshots: bool = false,
+    /// This node is to be added to a running cluster. Every node added that
+    /// way must be started with it, and again until it has joined; it does no
+    /// harm after that. The node does not campaign until a config from the
+    /// cluster names it (SONNY-8470). Without it a node counts itself among
+    /// the voters from the start: with no `peers` it elects itself, and the
+    /// entries it commits conflict with the cluster's.
+    joining: bool = false,
 
     pub fn validate(self: Config) ConfigError!void {
         if (self.id == 0) return ConfigError.InvalidId;
@@ -305,7 +312,7 @@ pub const RaftNode = struct {
                 // Snapshot has no config — fall back to static peers.
                 var all_voters = std.ArrayList(u64).empty;
                 defer all_voters.deinit(allocator);
-                try all_voters.append(allocator, config.id);
+                if (!config.joining) try all_voters.append(allocator, config.id);
                 try all_voters.appendSlice(allocator, config.peers);
                 membership_inst = try mem.MembershipState.init(allocator, all_voters.items);
             }
@@ -313,7 +320,7 @@ pub const RaftNode = struct {
             // No snapshot — use static config.peers.
             var all_voters = std.ArrayList(u64).empty;
             defer all_voters.deinit(allocator);
-            try all_voters.append(allocator, config.id);
+            if (!config.joining) try all_voters.append(allocator, config.id);
             try all_voters.appendSlice(allocator, config.peers);
             membership_inst = try mem.MembershipState.init(allocator, all_voters.items);
         }
@@ -329,6 +336,10 @@ pub const RaftNode = struct {
             const newest = configs.last();
             try membership_inst.applyConfig(.{ .index = newest.index, .term = newest.term, .kind = .config, .data = newest.data });
             snap_pending_config_index = if (membership_inst.is_joint) newest.index else 0;
+        }
+
+        if (!config.joining and config.peers.len == 0 and log_inst.lastIndex() == 0) {
+            std.log.warn("raft: node {d} knows no other node and leads a cluster of its own; to add it to a running one, start it with Config.joining", .{config.id});
         }
 
         // Restore hard state from storage to prevent double-voting on
@@ -629,11 +640,23 @@ pub const RaftNode = struct {
     /// Make the last config of the log the active one.
     fn useLastConfig(self: *RaftNode) !void {
         const item = self.configs.last();
-        try self.membership_state.applyConfig(.{ .index = item.index, .term = item.term, .kind = .config, .data = item.data });
+        // A joining node may start without any voter, and be back there.
+        if (self.configs.items.items.len == 1 and (try self.baseVoters()) == 0) {
+            self.membership_state.clear();
+        } else {
+            try self.membership_state.applyConfig(.{ .index = item.index, .term = item.term, .kind = .config, .data = item.data });
+        }
         // Tracked so a new leader can finalize the change if the one that
         // started it is gone (SEC-0120).
         self.pending_config_index = if (self.membership_state.is_joint) item.index else 0;
         if (self.role == .leader) try self.syncReplicationPeers();
+    }
+
+    /// The number of voters in the config the log starts from.
+    fn baseVoters(self: *RaftNode) !usize {
+        const cfg = (try mem.MembershipState.deserializeConfig(self.allocator, self.configs.items.items[0].data)).config;
+        defer self.freeConfig(cfg);
+        return cfg.voters.len;
     }
 
     /// The config in force at `index`; free it with `freeConfig`.
