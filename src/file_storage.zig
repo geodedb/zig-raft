@@ -125,13 +125,31 @@ pub const FileStorage = struct {
 
     /// Flush directory metadata to disk after a rename (SEC-0065).
     fn syncDir(self: *FileStorage) !void {
-        const sync_fd = try std.posix.openat(self.dir.handle, ".", .{ .DIRECTORY = true }, 0);
-        defer _ = std.c.close(sync_fd);
-        if (std.c.fdatasync(sync_fd) != 0) return error.InputOutput;
+        try syncDirAt(self.dir.handle, ".");
         self.dir_syncs += 1;
     }
 
+    fn syncDirAt(at: std.posix.fd_t, path: []const u8) !void {
+        const sync_fd = try std.posix.openat(at, path, .{ .DIRECTORY = true }, 0);
+        defer _ = std.c.close(sync_fd);
+        if (std.c.fdatasync(sync_fd) != 0) return error.InputOutput;
+    }
+
+    /// The directory `path` is in, as opened from the working directory.
+    fn parentOf(path: []const u8) []const u8 {
+        return std.fs.path.dirname(path) orelse ".";
+    }
+
     pub fn init(allocator: std.mem.Allocator, dir_path: []const u8) !FileStorage {
+        // The nearest directory that is there already: the ones below it are
+        // about to be created.
+        var found = dir_path;
+        while (parentOf(found).len < found.len) : (found = parentOf(found)) {
+            if (std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), found, .{})) |_| break else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
         var dir = try std.Io.Dir.cwd().createDirPathOpen(std.Io.Threaded.global_single_threaded.io(), dir_path, .{});
         errdefer dir.close(std.Io.Threaded.global_single_threaded.io());
 
@@ -161,6 +179,17 @@ pub const FileStorage = struct {
             fs.snapshot_config_voters.deinit(allocator);
             fs.snapshot_config_voters_outgoing.deinit(allocator);
             if (fs.wal_log) |*w| w.deinit();
+        }
+
+        // The last run may have stopped between a rename and its directory
+        // sync. What is read below is acted on, so its name must be durable
+        // first; so must those of the directories just created (SONNY-8470).
+        try fs.syncDir();
+        var made = dir_path;
+        while (made.len > found.len) {
+            made = parentOf(made);
+            try syncDirAt(std.posix.AT.FDCWD, made);
+            fs.dir_syncs += 1;
         }
 
         dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), "hard_state.tmp") catch {};
@@ -1161,6 +1190,7 @@ pub const FileStorage = struct {
     /// safely truncate, leaving the file untouched; that surfaces as a
     /// StorageError (SONNY-6622). Only a torn tail is truncated.
     fn openWal(self: *FileStorage) !wal_mod.WriteAheadLog {
+        try self.syncFoundLog();
         var w = wal_mod.WriteAheadLog.init(self.allocator, self.dir, "entries.wal", .{}) catch |err| {
             if (isWalRefusal(err)) {
                 std.log.warn("raft: FileStorage: refused to open entries.wal: {s}; the file was not modified", .{@errorName(err)});
@@ -1172,6 +1202,23 @@ pub const FileStorage = struct {
         // its name is (SONNY-8470).
         try self.syncDir();
         return w;
+    }
+
+    /// Entries written but not synced when the last run stopped are found
+    /// again and count as stored: sync them before they are read. After a
+    /// failed sync the page cache can hold records, marked clean, that never
+    /// reached the disk; dropping it makes recovery read what the disk has
+    /// (advisory, and only where there is posix_fadvise) (SONNY-8470).
+    fn syncFoundLog(self: *FileStorage) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const file = self.dir.openFile(io, "entries.wal", .{ .mode = .read_write }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer file.close(io);
+        try file.sync(io);
+        if (builtin.os.tag == .linux) _ = std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+        self.log_syncs += 1;
     }
 
     /// Compact the log and make its new file's name durable, before anything
