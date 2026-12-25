@@ -53,6 +53,8 @@ pub const Storage = struct {
         loadSnapshotMetadata: ?*const fn (*anyopaque) anyerror!?rpc.SnapshotMetadata = null,
         /// Optional: get ready for `entries`; see `prepareReads`.
         prepareReads: ?*const fn (*anyopaque) anyerror!void = null,
+        /// Optional: the most data one entry can hold. Null: no limit.
+        maxEntrySize: ?*const fn (*anyopaque) u64 = null,
     };
 
     pub fn saveHardState(self: Storage, hs: state.HardState) anyerror!void {
@@ -80,6 +82,10 @@ pub const Storage = struct {
     /// (SONNY-8470).
     pub fn prepareReads(self: Storage) anyerror!void {
         if (self.vtable.prepareReads) |f| try f(self.ptr);
+    }
+
+    pub fn maxEntrySize(self: Storage) u64 {
+        return if (self.vtable.maxEntrySize) |f| f(self.ptr) else std.math.maxInt(u64);
     }
 
     pub fn term(self: Storage, index: u64) anyerror!u64 {

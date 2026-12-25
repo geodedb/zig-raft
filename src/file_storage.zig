@@ -65,6 +65,9 @@ const VOTED_FOR_NONE: u64 = std.math.maxInt(u64);
 /// Payload header size: [term: u64 LE][kind: u8] = 9 bytes.
 const PAYLOAD_HEADER_SIZE: usize = 8 + 1;
 
+/// The most data of an entry that fits in one record of the WAL.
+const MAX_ENTRY_DATA: u64 = wal_mod.record.MAX_RECORD_SIZE - wal_mod.RECORD_HEADER_SIZE - wal_mod.RECORD_CRC_SIZE - PAYLOAD_HEADER_SIZE;
+
 pub const FileStorage = struct {
     dir: std.Io.Dir,
     lock_file: ?std.Io.File,
@@ -270,6 +273,7 @@ pub const FileStorage = struct {
         .syncStagedSnapshot = typeErasedSyncStagedSnapshot,
         .loadSnapshotMetadata = typeErasedLoadSnapshotMetadata,
         .prepareReads = typeErasedPrepareReads,
+        .maxEntrySize = typeErasedMaxEntrySize,
     };
 
     // ========================================================================
@@ -1308,6 +1312,10 @@ pub const FileStorage = struct {
     fn typeErasedPrepareReads(ptr: *anyopaque) anyerror!void {
         const self: *FileStorage = @ptrCast(@alignCast(ptr));
         return self.prepareReads();
+    }
+
+    fn typeErasedMaxEntrySize(_: *anyopaque) u64 {
+        return MAX_ENTRY_DATA;
     }
 
     pub fn loadHardStateImpl(self: *FileStorage) anyerror!state.HardState {

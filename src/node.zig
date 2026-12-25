@@ -86,7 +86,9 @@ pub const Config = struct {
     heartbeat_tick: u32 = 1,
     max_entries_per_msg: u32 = 64,
     max_bytes_per_msg: u64 = 1024 * 1024,
-    max_entry_size: u64 = 1024 * 1024, // 1 MiB default; 0 = unlimited
+    /// 1 MiB default. `max_bytes_per_msg` and the storage's largest record
+    /// (16 MiB for `FileStorage`) limit an entry as well; 0 leaves only those.
+    max_entry_size: u64 = 1024 * 1024,
     max_snapshot_size: u64 = 256 * 1024 * 1024, // 256 MiB default; 0 = unlimited
     snapshot_chunk_size: usize = 64 * 1024,
     snapshot_threshold: u32 = 1000,
@@ -471,8 +473,7 @@ pub const RaftNode = struct {
     /// current known leader (may be `null` if unknown, e.g. during election).
     pub fn propose(self: *RaftNode, data: []const u8) !void {
         if (self.role != .leader) return error.NotLeader;
-        if (self.config.max_entry_size > 0 and data.len > self.config.max_entry_size)
-            return error.EntryTooLarge;
+        if (data.len > self.entryLimit()) return error.EntryTooLarge;
 
         // Checked overflow: lastIndex + 1 (SEC-0071).
         const next_index = std.math.add(u64, self.log.lastIndex(), 1) catch return error.Overflow;
@@ -485,6 +486,14 @@ pub const RaftNode = struct {
         // log.append internally duplicates data, no need to pre-copy.
         try self.log.append(&.{entry});
         self.perf_stats.proposals += 1;
+    }
+
+    /// The most data an entry may hold: a larger one would never reach a
+    /// follower, whose messages are limited too, or never be stored.
+    fn entryLimit(self: *const RaftNode) u64 {
+        const c = &self.config;
+        const own = if (c.max_entry_size == 0) c.max_bytes_per_msg else @min(c.max_entry_size, c.max_bytes_per_msg);
+        return @min(own, self.storage.maxEntrySize());
     }
 
     pub fn proposeConfigChange(self: *RaftNode, new_peers: []const u64) !void {
@@ -506,12 +515,12 @@ pub const RaftNode = struct {
         // Pre-validate serialized size against max_entry_size BEFORE mutating
         // membership state (SEC-0029). Joint config format:
         //   [0x01][new_count: u32][new u64s...][old_count: u32][old u64s...]
-        if (self.config.max_entry_size > 0) {
+        {
             const current_voter_count = self.membership_state.voters.items.len;
             const new_size = std.math.mul(usize, new_peers.len, 8) catch return error.EntryTooLarge;
             const old_size = std.math.mul(usize, current_voter_count, 8) catch return error.EntryTooLarge;
             const total = std.math.add(usize, 1 + 4 + 4, std.math.add(usize, new_size, old_size) catch return error.EntryTooLarge) catch return error.EntryTooLarge;
-            if (total > self.config.max_entry_size) {
+            if (total > self.entryLimit()) {
                 return error.EntryTooLarge;
             }
         }
