@@ -760,6 +760,9 @@ pub const RaftNode = struct {
         {
             var had_config = false;
             for (self.ready_state.pending_committed_entries.items) |entry| {
+                // A snapshot installed after ready() brought a newer config
+                // (SONNY-8470).
+                if (entry.index <= self.log.snapshot_index) continue;
                 if (entry.kind == .config and entry.data.len > 0) {
                     try self.membership_state.applyConfig(entry);
                     had_config = true;
