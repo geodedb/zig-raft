@@ -862,3 +862,134 @@ test "SONNY-8470: entries a snapshot replaces before they are written are not ac
         try testing.expectEqual(@as(u64, 20), try store.fs.lastIndexImpl());
     }
 }
+
+// --- What storage and log know of each other --------------------------------
+
+test "SONNY-8470: a config entry delivered before a newer snapshot does not undo its config" {
+    for ([_]bool{ false, true }) |staged| {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        var n = try follower(alloc, &store, staged);
+        defer n.deinit();
+        const data = try mem.MembershipState.serializeConfig(alloc, .{ .voters = &.{ 1, 2, 3, 4, 5 }, .voters_outgoing = &.{}, .is_joint = false });
+        defer alloc.free(data);
+        const config: rpc.Entry = .{ .index = 2, .term = 1, .kind = .config, .data = data };
+        try n.step(1, ae(1, 0, 0, &.{ entry(1, 1), config }, 2));
+        _ = try n.ready();
+        // The config at 20 is cfg3.
+        try n.step(1, install(20, 1, "state at 20"));
+        try n.advance();
+        try testing.expectEqualSlices(u64, cfg3.voters, n.membership_state.voters.items);
+        try drain(&n);
+        try testing.expectEqualSlices(u64, cfg3.voters, n.membership_state.voters.items);
+    }
+}
+
+test "SONNY-8470: rewriting entries keeps the ones already stored at every step" {
+    var store: Store = undefined;
+    try store.init();
+    defer store.deinit();
+    try store.fs.appendEntriesImpl(&.{ entry(1, 1), entry(2, 1), entry(3, 1), entry(4, 1), entry(5, 1) });
+    store.fs.crash_at = .after_truncate;
+    // Written again unchanged: nothing goes.
+    try store.fs.appendEntriesImpl(&.{ entry(3, 1), entry(4, 1), entry(5, 1) });
+    // Only the last one differs.
+    try testing.expectError(error.SimulatedCrash, store.fs.appendEntriesImpl(&.{ entry(3, 1), entry(4, 1), entry(5, 2) }));
+    store.fs.crash_at = .none;
+    try store.reopen();
+    try testing.expectEqual(@as(u64, 4), try store.fs.lastIndexImpl());
+    try store.fs.appendEntriesImpl(&.{ entry(4, 1), entry(5, 2), entry(6, 2) });
+    // The log ends where the entries written last do.
+    try store.fs.appendEntriesImpl(&.{ entry(4, 1), entry(5, 2) });
+    try store.reopen();
+    try testing.expectEqual(@as(u64, 5), try store.fs.lastIndexImpl());
+    try testing.expectEqual(@as(u64, 2), try store.fs.termImpl(5));
+    const got = try store.fs.entriesImpl(1, 6);
+    defer rpc.freeEntries(alloc, got);
+    for (got) |e| try testing.expectEqualStrings("payload", e.data);
+}
+
+test "SONNY-8470: a log found on open is synced before it is used" {
+    var store: Store = undefined;
+    try store.init();
+    defer store.deinit();
+    try store.fs.appendEntriesImpl(&.{ entry(1, 1), entry(2, 1) });
+    try store.reopen();
+    try testing.expect(store.fs.log_syncs > 0);
+    try testing.expectEqual(@as(u64, 2), try store.fs.lastIndexImpl());
+}
+
+test "SONNY-8470: open makes the names of what it found and created durable" {
+    var store: Store = undefined;
+    try store.init();
+    defer store.deinit();
+    // A vote, no log: the last run may have stopped before the directory sync.
+    try store.fs.saveHardStateImpl(.{ .current_term = 3, .voted_for = 1 });
+    try store.reopen();
+    try testing.expect(store.fs.dir_syncs > 0);
+
+    // The data directory and the one above it are new: they and the one that
+    // was there.
+    const path = try std.fmt.allocPrint(alloc, "{s}/new/deeper", .{store.path});
+    defer alloc.free(path);
+    var fs = try FileStorage.init(alloc, path);
+    defer fs.deinit();
+    try testing.expect(fs.dir_syncs >= 3);
+}
+
+test "SONNY-8470: the log follows a snapshot saved by a call that reported an error" {
+    for ([_]FileStorage.CrashPoint{ .after_meta_rename, .after_data_rename }) |point| for ([_]bool{ false, true }) |staged| {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        var n = try follower(alloc, &store, staged);
+        defer n.deinit();
+        try n.step(1, ae(1, 0, 0, &.{ entry(1, 1), entry(2, 1), entry(3, 1) }, 2));
+        try drain(&n);
+
+        store.fs.crash_at = point;
+        const saved: anyerror!void = if (!staged) n.reportSnapshot("state") else blk: {
+            const s = store.fs.storage();
+            var st = try s.stageSnapshot(alloc, .{ .metadata = .{ .index = 2, .term = 1, .config = cfg3 }, .data = "state" });
+            defer s.releaseStagedSnapshot(&st);
+            break :blk n.commitSnapshot(&st);
+        };
+        store.fs.crash_at = .none;
+        // Success only if everything is known already.
+        if (saved) |_| try testing.expectEqual(@as(u64, 2), n.log.snapshot_index) else |_| {}
+        try drain(&n);
+        try testing.expectEqual(@as(u64, 2), store.fs.snapshot_index);
+        try testing.expectEqual(@as(u64, 2), n.log.snapshot_index);
+        try testing.expectEqual(@as(u64, 1), n.log.snapshot_term);
+        try testing.expectEqual(@as(u64, 2), n.snapshot_state.snapshot_index);
+        try n.step(1, ae(1, 3, 1, &.{entry(4, 1)}, 4));
+        try drain(&n);
+        try testing.expectEqual(@as(u64, 4), n.log.applied);
+    };
+}
+
+fn unreadableTerm(_: *anyopaque, _: u64) anyerror!u64 {
+    return error.InputOutput;
+}
+
+test "SONNY-8470: a log whose terms cannot be read neither grants votes nor drops entries" {
+    var store: Store = undefined;
+    try store.init();
+    defer store.deinit();
+    try store.fs.appendEntriesImpl(&.{ entry(1, 5), entry(2, 5), entry(3, 5) });
+    try store.fs.saveHardStateImpl(.{ .current_term = 5, .voted_for = null });
+    var vtable = store.fs.storage().vtable.*;
+    var n = try RaftNode.init(alloc, .{ .id = 2, .peers = &.{ 1, 3 } }, .{ .ptr = store.fs.storage().ptr, .vtable = &vtable });
+    defer n.deinit();
+    vtable.term = unreadableTerm;
+    try testing.expectError(error.InputOutput, n.step(3, vote(6, 3, 1, 1)));
+    try testing.expectEqual(@as(?u64, null), n.voted_for);
+    try testing.expect(!n.log.isUpToDate(1, 1));
+    // From the start of the log, whose term needs no read.
+    try testing.expectError(error.InputOutput, n.step(1, ae(6, 0, 0, &.{ entry(1, 5), entry(2, 5) }, 0)));
+    vtable.term = store.fs.storage().vtable.term;
+    try drain(&n);
+    try testing.expectEqual(@as(u64, 3), n.log.lastIndex());
+    try testing.expectEqual(@as(u64, 3), try store.fs.lastIndexImpl());
+}

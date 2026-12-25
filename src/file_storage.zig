@@ -88,13 +88,15 @@ pub const FileStorage = struct {
     crash_at: CrashPoint = .none,
     /// Directory syncs done, for tests.
     dir_syncs: u64 = 0,
+    /// Syncs of a log found on open, for tests.
+    log_syncs: u64 = 0,
     /// A snapshot commit passed its commit point (the metadata rename) but
     /// is not complete: `finishCommit` does the rest (SONNY-8470).
     unfinished_commit: ?struct { drops_entries: bool } = null,
 
     pub const DirectoryAlreadyLocked = error.WouldBlock;
 
-    pub const CrashPoint = enum { none, before_meta_rename, after_meta_rename, after_data_rename, staged_sync };
+    pub const CrashPoint = enum { none, before_meta_rename, after_meta_rename, after_data_rename, staged_sync, after_truncate };
 
     const stage_prefix = "snapshot.stage.";
     const commit_prefix = "snapshot.commit.";
@@ -1214,6 +1216,7 @@ pub const FileStorage = struct {
 
         // Truncate the in-memory index only once the WAL matches it.
         self.index.shrinkRetainingCapacity(pos);
+        if (builtin.is_test and self.crash_at == .after_truncate) return error.SimulatedCrash;
     }
 
     /// LogCorrupted unless the WAL's records can be read in order up to and
