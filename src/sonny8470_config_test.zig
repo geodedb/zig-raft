@@ -647,6 +647,23 @@ test "SONNY-8470: a joining node does not campaign before the cluster names it, 
     };
 }
 
+test "SONNY-8470: a node its config does not name votes once its leader is gone" {
+    // Whatever its timeout, and however long the leader has been gone.
+    for ([_]u32{ 10, 11, 19 }) |timeout| for (0..45) |extra| {
+        var ms = stg.InMemoryStorage.init(alloc);
+        defer ms.deinit();
+        var n = try RaftNode.init(alloc, .{ .id = 4, .peers = &.{}, .joining = true, .pre_vote = false, .election_tick = 10 }, ms.storage());
+        defer n.deinit();
+        try n.step(1, .{ .append_entries = .{ .term = 1, .leader_id = 1, .prev_log_index = 0, .prev_log_term = 0, .entries = &.{}, .leader_commit = 0 } });
+        n.election_state.election_timeout = timeout;
+        for (0..timeout + extra) |_| try n.tick(null);
+        try testing.expectEqual(state.Role.follower, n.role);
+        try n.stepFrom(.{ .id = 2, .verified = true }, .{ .request_vote = .{ .term = 2, .candidate_id = 2, .last_log_index = 1, .last_log_term = 1, .pre_vote = false } });
+        try testing.expectEqual(@as(u64, 2), n.current_term);
+        try testing.expectEqual(@as(?u64, 2), n.voted_for);
+    };
+}
+
 test "SONNY-8470: a joining node whose config entry is replaced waits again" {
     var ms = stg.InMemoryStorage.init(alloc);
     defer ms.deinit();
