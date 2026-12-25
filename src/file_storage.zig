@@ -46,6 +46,11 @@
 //!   after it, or a WAL in the other key mode, fails `init` with
 //!   `StorageError.LogCorrupted` / `LogAuthFailed` / `LogEncryptionMismatch`
 //!   and leaves the file untouched (SONNY-6622).
+//!   A damaged LAST record cannot be told from a write that was interrupted:
+//!   it is dropped like a torn tail, even if the entry was acknowledged. The
+//!   format does not say how far the log was synced. Such a node lacks an
+//!   entry it acknowledged; replace its data from the others if its disk is
+//!   known to have damaged the log.
 //! - Compaction: handled by the wal library (atomic rewrite via temp + rename).
 //!   A compaction the WAL refuses is logged, not fatal: the snapshot is
 //!   durable, the WAL stays in use, and recovery skips records at or below
@@ -64,6 +69,9 @@ const VOTED_FOR_NONE: u64 = std.math.maxInt(u64);
 
 /// Payload header size: [term: u64 LE][kind: u8] = 9 bytes.
 const PAYLOAD_HEADER_SIZE: usize = 8 + 1;
+
+/// For a test: recovery's read of the log ends after this index.
+var recovery_reads_through: u64 = std.math.maxInt(u64);
 
 /// The most data of an entry that fits in one record of the WAL.
 const MAX_ENTRY_DATA: u64 = wal_mod.record.MAX_RECORD_SIZE - wal_mod.RECORD_HEADER_SIZE - wal_mod.RECORD_CRC_SIZE - PAYLOAD_HEADER_SIZE;
@@ -331,6 +339,11 @@ pub const FileStorage = struct {
             if (self.index.items[pos].term != all[stored].term) break;
         }
         const ents = all[stored..];
+        // Nor may an entry be missing: recovery and reads count on that.
+        for (ents, 0..) |entry, i| {
+            const before = if (i > 0) ents[i - 1].index else if (stored > 0) all[stored - 1].index else self.lastStored();
+            if (entry.index > before +| 1) return error.LogGap;
+        }
         if (ents.len == 0) return self.truncateFrom(all[all.len - 1].index +| 1);
         const first_new_index = ents[0].index;
 
@@ -401,9 +414,22 @@ pub const FileStorage = struct {
         }
     }
 
+    /// The last index stored, in the log or the snapshot.
+    fn lastStored(self: *const FileStorage) u64 {
+        if (self.index.items.len == 0) return self.snapshot_index;
+        return self.index.items[self.index.items.len - 1].raft_index;
+    }
+
     /// Open the log again after a failed write closed it.
     fn reopenWal(self: *FileStorage) !void {
-        if (self.wal_log == null) self.wal_log = try self.openWal();
+        if (self.wal_log != null) return;
+        var w = try self.openWal();
+        if (self.index.items.len > 0 and w.currentLsn() < self.lastStored()) {
+            w.deinit();
+            std.log.warn("raft: FileStorage: entries.wal ends before index {d}, which was stored", .{self.lastStored()});
+            return stg.StorageError.LogCorrupted;
+        }
+        self.wal_log = w;
     }
 
     pub fn prepareReads(self: *FileStorage) !void {
@@ -444,6 +470,7 @@ pub const FileStorage = struct {
             if (entry_opt == null) return stg.StorageError.Unavailable;
             var wal_entry = &entry_opt.?;
             defer wal_entry.deinit();
+            if (wal_entry.lsn != lo + i) return stg.StorageError.LogCorrupted;
 
             const payload = wal_entry.payload;
             if (payload.len < PAYLOAD_HEADER_SIZE) return stg.StorageError.Unavailable;
@@ -1185,11 +1212,14 @@ pub const FileStorage = struct {
         var iter = try self.wal_log.?.iterator(0);
         defer iter.deinit();
 
+        var last_read: u64 = 0;
         while (true) {
             var entry_opt = iter.next() catch |err| return mapWalError(err);
             if (entry_opt == null) break;
             var wal_entry = &entry_opt.?;
             defer wal_entry.deinit();
+            if (builtin.is_test and wal_entry.lsn > recovery_reads_through) break;
+            last_read = wal_entry.lsn;
 
             if (wal_entry.payload.len < PAYLOAD_HEADER_SIZE) return stg.StorageError.LogCorrupted;
             const term = std.mem.readInt(u64, wal_entry.payload[0..8], .little);
@@ -1207,6 +1237,13 @@ pub const FileStorage = struct {
                 .term = term,
                 .data_len = data_len,
             });
+        }
+        // The iterator ends at a record it cannot read, too; opening the log
+        // read them all. Going on would cut off the rest at the next append
+        // (SONNY-8470).
+        if (@max(last_read, self.snapshot_index) < self.wal_log.?.currentLsn()) {
+            std.log.warn("raft: FileStorage: entries.wal could be read only up to index {d}", .{last_read});
+            return stg.StorageError.LogCorrupted;
         }
     }
 
@@ -1862,4 +1899,26 @@ test "FileStorage: truncating over a damaged record refuses instead of dropping 
     }
     // The file was not cut back to before the damaged record.
     try expectOpenRefused(full_path, "LogCorrupted");
+}
+
+test "SONNY-8470: a log that can be read only in part fails init" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/raft", .{tmp.sub_path});
+    defer alloc.free(path);
+    var ents: [3]rpc.Entry = undefined;
+    for (&ents, 1..) |*e, i| e.* = .{ .index = i, .term = 1, .kind = .normal, .data = "entry" };
+    {
+        var fs = try FileStorage.init(alloc, path);
+        defer fs.deinit();
+        try fs.appendEntriesImpl(&ents);
+    }
+    recovery_reads_through = 2;
+    defer recovery_reads_through = std.math.maxInt(u64);
+    try std.testing.expectError(stg.StorageError.LogCorrupted, FileStorage.init(alloc, path));
+    recovery_reads_through = std.math.maxInt(u64);
+    var fs = try FileStorage.init(alloc, path);
+    defer fs.deinit();
+    try std.testing.expectEqual(@as(u64, 3), try fs.lastIndexImpl());
 }
