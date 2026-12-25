@@ -359,8 +359,9 @@ const Sim = struct {
     }
 
     /// The voters of the newest leader's config all applied everything. Not
-    /// one that needs a snapshot from a leader its own config does not name:
-    /// it refuses that (SEC-0134) until another node leads.
+    /// those that need a snapshot from it and refuse it because their own
+    /// config does not name that leader (SEC-0134): they wait until another
+    /// node leads, and so does the cluster if it has no majority without them.
     fn converged(self: *Sim) bool {
         var leader: ?*RaftNode = null;
         for (1..self.opt.nodes + 1) |id| {
@@ -368,13 +369,27 @@ const Sim = struct {
             if (r.role == .leader and (leader == null or r.current_term > leader.?.current_term)) leader = r;
         }
         const l = leader orelse return false;
-        if (l.membership_state.is_joint or l.log.committed != l.log.lastIndex()) return false;
-        for (l.membership_state.voters.items) |id| {
-            const r = &self.nodes[id].raft;
-            if (r.log.lastIndex() < l.log.snapshot_index and !mem.isVoter(r.membership_state.config(), l.id)) continue;
-            if (self.nodes[id].sm.items.len != self.committed.items.len) return false;
+        const cfg = l.membership_state.config();
+        if (!self.majorityFollows(l, cfg.voters)) return true;
+        if (cfg.is_joint and !self.majorityFollows(l, cfg.voters_outgoing)) return true;
+        if (cfg.is_joint or l.log.committed != l.log.lastIndex()) return false;
+        for (cfg.voters) |id| {
+            if (!self.refusesSnapshot(id, l) and self.nodes[id].sm.items.len != self.committed.items.len) return false;
         }
         return self.committed.items.len == l.log.committed;
+    }
+
+    fn refusesSnapshot(self: *Sim, id: u64, leader: *RaftNode) bool {
+        const r = &self.nodes[id].raft;
+        return r.log.lastIndex() < leader.log.snapshot_index and !mem.isVoter(r.membership_state.config(), leader.id);
+    }
+
+    fn majorityFollows(self: *Sim, leader: *RaftNode, voters: []const u64) bool {
+        var count: usize = 0;
+        for (voters) |id| {
+            if (!self.refusesSnapshot(id, leader)) count += 1;
+        }
+        return count > voters.len / 2;
     }
 };
 
