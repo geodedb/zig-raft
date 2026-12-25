@@ -61,6 +61,8 @@ const Sim = struct {
     weights: [8]u32 = undefined,
     /// Percent of tries that leave a waiting snapshot chunk where it is.
     hold_snapshots: u32 = 0,
+    /// Percent of messages lost on arrival.
+    lose: u32 = 0,
 
     fn rand(self: *Sim) std.Random {
         return self.prng.random();
@@ -194,7 +196,7 @@ const Sim = struct {
             if (self.chance(8)) self.router.enqueue(env.from, env.to, env.msg);
             _ = q.orderedRemove(at);
             defer trans.InProcessTransport.freeMessage(alloc, env.msg);
-            if (self.nodes[id].up) try self.step(id, env.from, env.msg);
+            if (self.nodes[id].up and !self.chance(self.lose)) try self.step(id, env.from, env.msg);
             return;
         }
     }
@@ -395,6 +397,7 @@ fn runSeed(seed: u64, opt: Options) !void {
         w.* = sim.rand().intRangeAtMost(u32, range[0], range[1]);
     }
     sim.hold_snapshots = sim.rand().uintAtMost(u32, 99);
+    sim.lose = sim.rand().uintAtMost(u32, 40);
     for (0..opt.steps) |_| try sim.act();
     try sim.converge();
 }
@@ -412,6 +415,7 @@ fn runSeeds(opt: Options) !void {
     for (first..first + setting("RAFT_SEEDS", 10)) |seed| {
         runSeed(seed, opt) catch |err| {
             std.debug.print("RAFT_SEED={d}: {s}\n", .{ seed, @errorName(err) });
+            if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
             failed = err;
         };
     }

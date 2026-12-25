@@ -958,6 +958,8 @@ test "SONNY-8470: the log follows a snapshot saved by a call that reported an er
         store.fs.crash_at = .none;
         // Success only if everything is known already.
         if (saved) |_| try testing.expectEqual(@as(u64, 2), n.log.snapshot_index) else |_| {}
+        // Entries it covers, sent again before the next cycle.
+        try n.step(1, ae(1, 0, 0, &.{ entry(1, 1), entry(2, 1), entry(3, 1) }, 2));
         try drain(&n);
         try testing.expectEqual(@as(u64, 2), store.fs.snapshot_index);
         try testing.expectEqual(@as(u64, 2), n.log.snapshot_index);
@@ -992,4 +994,46 @@ test "SONNY-8470: a log whose terms cannot be read neither grants votes nor drop
     try drain(&n);
     try testing.expectEqual(@as(u64, 3), n.log.lastIndex());
     try testing.expectEqual(@as(u64, 3), try store.fs.lastIndexImpl());
+}
+
+// --- Catching up, and the size of a config ----------------------------------
+
+test "SONNY-8470: a follower that compacted past what the leader knows of it says what it holds" {
+    var buf: [16]rpc.Entry = undefined;
+    var store: Store = undefined;
+    try store.init();
+    defer store.deinit();
+    var n = try follower(alloc, &store, true);
+    defer n.deinit();
+    try n.step(1, ae(1, 0, 0, run(&buf, 1, 12, 1), 10));
+    try drain(&n);
+    try n.reportSnapshot("state at 10");
+
+    // The acknowledgement was lost: the leader goes on from entry 5.
+    try n.step(1, ae(1, 4, 1, run(&buf, 5, 9, 1), 10));
+    const rd = try n.ready();
+    try testing.expectEqual(@as(usize, 1), rd.messages.len);
+    const r = rd.messages[0].msg.append_entries_response;
+    try testing.expect(r.success);
+    try testing.expectEqual(@as(u64, 10), r.match_index);
+    try n.advance();
+    try testing.expectEqual(@as(u64, 12), n.log.lastIndex());
+}
+
+test "SONNY-8470: a config change with more voters than a peer accepts is refused" {
+    var ms = stg.InMemoryStorage.init(alloc);
+    defer ms.deinit();
+    var n = try RaftNode.init(alloc, .{ .id = 1, .peers = &.{}, .pre_vote = false, .rng_seed = 1 }, ms.storage());
+    defer n.deinit();
+    while (n.role == .follower) try n.tick(null);
+    if (n.role == .candidate) try n.step(1, .{ .request_vote_response = .{ .term = n.current_term, .vote_granted = true, .pre_vote = false } });
+    try testing.expectEqual(state.Role.leader, n.role);
+    var ids: [mem.MAX_VOTERS_PER_SET + 1]u64 = undefined;
+    for (&ids, 1..) |*id, i| id.* = i;
+    const last = n.log.lastIndex();
+    try testing.expectError(error.InvalidData, n.proposeConfigChange(&ids));
+    try testing.expectError(error.InvalidData, n.proposeConfigChange(&.{}));
+    try testing.expectEqual(last, n.log.lastIndex());
+    try testing.expect(!n.membership_state.is_joint);
+    try n.proposeConfigChange(ids[0..mem.MAX_VOTERS_PER_SET]);
 }
