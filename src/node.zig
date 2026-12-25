@@ -961,7 +961,7 @@ pub const RaftNode = struct {
     /// commit it with `commitSnapshot` (under the lock).
     pub fn snapshotPoint(self: *RaftNode) !SnapshotPoint {
         const index = self.log.applied;
-        const term = self.log.term(index) catch 0;
+        const term = try self.log.term(index);
         // Not the active one, which may be newer than `index`.
         const cfg = try mem.MembershipState.deserializeConfig(self.allocator, self.configs.at(index).data);
         return .{
@@ -1006,11 +1006,25 @@ pub const RaftNode = struct {
     /// lock. The data write (and with `FileStorage` its fsync) happens
     /// inside: for large snapshots use `snapshotPoint`,
     /// `Storage.stageSnapshot` and `commitSnapshot` (SONNY-6653).
+    ///
+    /// `data` is taken for the state at the applied index. If this node may
+    /// be stepped between the last Ready and this call, state the index with
+    /// `reportSnapshotAt`: a snapshot installed meanwhile moved it.
     pub fn reportSnapshot(self: *RaftNode, data: []const u8) !void {
-        const last_applied = self.log.applied;
-        const applied_term = self.log.term(last_applied) catch 0;
-        // Not the active one, which may be newer than `last_applied`.
-        const cfg = try self.configAt(last_applied);
+        return self.reportSnapshotAt(self.log.applied, data);
+    }
+
+    /// `reportSnapshot` for the state at `index`, the last entry (or
+    /// snapshot) the state machine applied. The errors, after which nothing
+    /// changed, are those of `commitSnapshot`: error.SnapshotOutOfDate if the
+    /// log is compacted to or past `index`, for example by a snapshot the
+    /// next Ready delivers, and error.SnapshotNotApplied.
+    pub fn reportSnapshotAt(self: *RaftNode, index: u64, data: []const u8) !void {
+        if (index <= self.log.snapshot_index) return error.SnapshotOutOfDate;
+        if (index > self.log.applied) return error.SnapshotNotApplied;
+        const term = try self.log.term(index);
+        // Not the active one, which may be newer than `index`.
+        const cfg = try self.configAt(index);
         defer self.freeConfig(cfg);
 
         // Not saved: not this node's snapshot, ask for it again.
@@ -1018,17 +1032,17 @@ pub const RaftNode = struct {
         const old_term = self.snapshot_state.snapshot_term;
         const snapshot_val = self.snapshot_state.createLocalSnapshot(
             data,
-            last_applied,
-            applied_term,
+            index,
+            term,
             cfg,
         );
 
         self.storage.saveSnapshot(snapshot_val) catch |err| {
             self.snapshot_state.snapshot_index = old_index;
             self.snapshot_state.snapshot_term = old_term;
-            return self.savedAfterAll(last_applied, err);
+            return self.savedAfterAll(index, err);
         };
-        try self.compactLog(last_applied);
+        try self.compactLog(index);
     }
 
     /// Saving the snapshot at `index` failed with `err`. If it went past the

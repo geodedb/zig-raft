@@ -133,6 +133,24 @@ test "SONNY-8470: a state is not saved as the snapshot installed after it" {
     };
 }
 
+test "SONNY-8470: a snapshot is saved for the index its caller states" {
+    var store: Store = undefined;
+    try store.init();
+    defer store.deinit();
+    var n = try RaftNode.init(alloc, .{ .id = 2, .peers = &.{ 1, 3 } }, store.fs.storage());
+    defer n.deinit();
+    var buf: [16]rpc.Entry = undefined;
+    try n.step(1, ae(0, run(&buf, 1, 15), 12));
+    try drain(&n);
+    try testing.expectError(error.SnapshotNotApplied, n.reportSnapshotAt(13, "state at 13"));
+    try n.reportSnapshotAt(10, "state at 10");
+    try testing.expectError(error.SnapshotOutOfDate, n.reportSnapshotAt(10, "state at 10"));
+    try testing.expectEqual(@as(u64, 10), store.fs.snapshot_index);
+    try testing.expectEqual(@as(u64, 1), store.fs.snapshot_term);
+    try testing.expectEqual(@as(u64, 15), n.log.lastIndex());
+    try testing.expectEqual(@as(u64, 12), n.log.applied);
+}
+
 test "SONNY-8470: an acknowledgement without an index counts for the snapshot that was sent" {
     var ms = stg.InMemoryStorage.init(alloc);
     defer ms.deinit();
