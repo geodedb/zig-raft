@@ -368,6 +368,18 @@ test "scenario: chunked_snapshot_transfer" {
     const leader_id = try net.waitForLeader(50);
     const leader = net.nodes.get(leader_id).?;
 
+    // Pick a follower that misses the entries: one that holds them would only
+    // acknowledge the snapshot (SONNY-8470).
+    var follower_id: u64 = 0;
+    for (net.node_ids.items) |id| {
+        if (id != leader_id) {
+            follower_id = id;
+            break;
+        }
+    }
+    const follower = net.nodes.get(follower_id).?;
+    try net.pauseNode(follower_id);
+
     // Propose entries so we have something to snapshot.
     var i: u32 = 0;
     while (i < 3) : (i += 1) {
@@ -402,17 +414,7 @@ test "scenario: chunked_snapshot_transfer" {
     // Should produce ceil(100/7) = 15 chunks.
     try std.testing.expectEqual(@as(usize, 15), msgs.len);
 
-    // Pick a follower and deliver all chunks via step().
-    var follower_id: u64 = 0;
-    for (net.node_ids.items) |id| {
-        if (id != leader_id) {
-            follower_id = id;
-            break;
-        }
-    }
-    const follower = net.nodes.get(follower_id).?;
-
-    // Deliver each chunk in order.
+    // Deliver each chunk in order, via step().
     for (msgs, 0..) |m, idx| {
         const is_chunk = m.install_snapshot;
         // Verify offset progression.
@@ -431,6 +433,7 @@ test "scenario: chunked_snapshot_transfer" {
     // Follower's snapshot state should be updated.
     try std.testing.expectEqual(snap.metadata.index, follower.snapshot_state.snapshot_index);
     try std.testing.expectEqual(snap.metadata.term, follower.snapshot_state.snapshot_term);
+    net.resumeNode(follower_id);
 
     try checkInvariants(allocator, &net);
 }

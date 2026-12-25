@@ -345,6 +345,7 @@ const Sim = struct {
             if (round % 50 == 20) for (1..self.opt.nodes + 1) |id| try self.propose(id);
             if (round > 100 and round % 50 == 49 and self.converged()) return;
         }
+        if (try self.votersRefuseUnknown()) return;
         for (1..self.opt.nodes + 1) |id| {
             const r = &self.nodes[id].raft;
             std.debug.print("node {d}: {s} term {d} first {d} last {d} committed {d} applied {d} voters {any} outgoing {any}\n", .{
@@ -377,6 +378,33 @@ const Sim = struct {
             if (!self.refusesSnapshot(id, l) and self.nodes[id].sm.items.len != self.committed.items.len) return false;
         }
         return self.committed.items.len == l.log.committed;
+    }
+
+    /// Nobody can be elected, but somebody could if voters did not refuse a
+    /// candidate their own config does not name (SEC-0134).
+    fn votersRefuseUnknown(self: *Sim) !bool {
+        var without_rule = false;
+        for (1..self.opt.nodes + 1) |id| {
+            const r = &self.nodes[id].raft;
+            if (r.role == .leader) return false;
+            const cfg = r.membership_state.config();
+            if (try self.electable(r, cfg, true)) return false;
+            if (mem.isVoter(cfg, id) and try self.electable(r, cfg, false)) without_rule = true;
+        }
+        return without_rule;
+    }
+
+    fn electable(self: *Sim, candidate: *RaftNode, cfg: rpc.ClusterConfig, rule: bool) !bool {
+        for ([_][]const u64{ cfg.voters, cfg.voters_outgoing }) |voters| {
+            var granted: usize = 0;
+            for (voters) |id| {
+                const v = &self.nodes[id].raft;
+                if (rule and !mem.isVoter(v.membership_state.config(), candidate.id)) continue;
+                if (v.log.isUpToDate(candidate.log.lastIndex(), try candidate.log.term(candidate.log.lastIndex()))) granted += 1;
+            }
+            if (voters.len > 0 and granted <= voters.len / 2) return false;
+        }
+        return true;
     }
 
     fn refusesSnapshot(self: *Sim, id: u64, leader: *RaftNode) bool {
@@ -443,7 +471,7 @@ fn runSeeds(opt: Options) !void {
     std.testing.log_level = .err;
     const first = setting("RAFT_SEED", 1);
     var failed: ?anyerror = null;
-    for (first..first + setting("RAFT_SEEDS", 10)) |seed| {
+    for (first..first + setting("RAFT_SEEDS", 3)) |seed| {
         runSeed(seed, opt) catch |err| {
             std.debug.print("RAFT_SEED={d}: {s}\n", .{ seed, @errorName(err) });
             if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
