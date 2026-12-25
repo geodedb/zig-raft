@@ -199,6 +199,11 @@ pub const RaftNode = struct {
     /// advancePersist() of the current Ready succeeded: its messages may be
     /// on their way (SONNY-8470).
     entries_persisted: bool = false,
+    /// The configs in the log; `membership_state` is the last one.
+    configs: mem.ConfigHistory,
+    /// Following the log's configs failed half way (out of memory): read
+    /// them again before anything else (`rebuildConfigs`).
+    configs_stale: bool = false,
     /// Saving a snapshot failed: the storage may hold it all the same, and
     /// the log then has to follow (`settleSnapshot`, SONNY-8470).
     snapshot_unsettled: bool = false,
@@ -299,6 +304,16 @@ pub const RaftNode = struct {
         // Free membership on init failure to prevent leak (SEC-0126).
         errdefer membership_inst.deinit();
 
+        // The newest config entry in the log counts, committed or not.
+        var configs = try mem.ConfigHistory.init(allocator, snap_idx, membership_inst.config());
+        errdefer configs.deinit();
+        try readConfigs(&configs, &log_inst);
+        if (configs.items.items.len > 1) {
+            const newest = configs.last();
+            try membership_inst.applyConfig(.{ .index = newest.index, .term = newest.term, .kind = .config, .data = newest.data });
+            snap_pending_config_index = if (membership_inst.is_joint) newest.index else 0;
+        }
+
         // Restore hard state from storage to prevent double-voting on
         // restart and term regression (SEC-0077).
         const restored_hs = try storage_impl.loadHardState();
@@ -322,6 +337,7 @@ pub const RaftNode = struct {
             ),
             .replication_state = null,
             .membership_state = membership_inst,
+            .configs = configs,
             .snapshot_state = snap.SnapshotState.init(
                 allocator,
                 config.snapshot_threshold,
@@ -346,6 +362,7 @@ pub const RaftNode = struct {
             self.replication_state = null;
         }
         self.membership_state.deinit();
+        self.configs.deinit();
         self.snapshot_state.deinit();
         self.ready_state.deinit();
     }
@@ -462,6 +479,7 @@ pub const RaftNode = struct {
 
     pub fn proposeConfigChange(self: *RaftNode, new_peers: []const u64) !void {
         if (self.role != .leader) return error.NotLeader;
+        if (self.configs_stale) try self.rebuildConfigs();
 
         // More voters than `applyConfig` accepts would commit an entry no
         // node can apply (SONNY-8470).
@@ -500,10 +518,108 @@ pub const RaftNode = struct {
         // Roll back prepared voter list if log.append fails (SEC-0138).
         errdefer self.membership_state.rollbackProposeChange();
 
-        try self.log.append(&.{entry});
+        try self.appendConfig(entry);
         // Mutate membership state only AFTER log.append succeeds (SEC-0138).
         self.membership_state.commitProposeChange();
         self.pending_config_index = entry.index;
+        self.followNewPeers();
+    }
+
+    /// Append a leader's own config entry, and note it.
+    fn appendConfig(self: *RaftNode, entry: rpc.Entry) !void {
+        try self.configs.note(entry);
+        errdefer self.configs.dropLast();
+        try self.log.append(&.{entry});
+    }
+
+    /// Replicate to the voters of a config the leader just appended.
+    fn followNewPeers(self: *RaftNode) void {
+        // The entry stands; `rebuildConfigs` tries again.
+        self.syncReplicationPeers() catch {
+            self.configs_stale = true;
+        };
+    }
+
+    /// Note the config entries between the last config noted and the log's end.
+    fn readConfigs(configs: *mem.ConfigHistory, log: *raft_log.RaftLog) !void {
+        var lo = @max(configs.last().index, log.snapshot_index) + 1;
+        const end = log.lastIndex() + 1;
+        // About 16 MiB at a time, going by the size of the entries before.
+        var count: u64 = 16;
+        while (lo < end) {
+            const hi = @min(lo +| count, end);
+            const entries = try log.slice(lo, hi);
+            defer rpc.freeEntries(configs.allocator, entries);
+            var bytes: u64 = 0;
+            for (entries) |entry| {
+                try configs.note(entry);
+                bytes += entry.data.len;
+            }
+            count = std.math.clamp((16 << 20) / (bytes / entries.len + 1), 16, count * 16);
+            lo = hi;
+        }
+    }
+
+    /// Follow the log after `entries` were put into it: configs whose entry
+    /// was replaced go, new ones count from here on.
+    fn followConfigs(self: *RaftNode, entries: []const rpc.Entry) !void {
+        errdefer self.configs_stale = true;
+        var changed = try self.dropReplacedConfigs();
+        for (entries) |entry| {
+            const before = self.configs.last().index;
+            if (entry.index > self.log.snapshot_index) try self.configs.note(entry);
+            if (self.configs.last().index != before) changed = true;
+        }
+        if (changed) try self.useLastConfig();
+    }
+
+    fn dropReplacedConfigs(self: *RaftNode) !bool {
+        var dropped = false;
+        while (self.configs.items.items.len > 1) {
+            const item = self.configs.last();
+            if (try self.log.holds(item.index, item.term)) break;
+            self.configs.dropLast();
+            dropped = true;
+        }
+        return dropped;
+    }
+
+    fn rebuildConfigs(self: *RaftNode) !void {
+        _ = try self.dropReplacedConfigs();
+        try readConfigs(&self.configs, &self.log);
+        try self.useLastConfig();
+        self.configs_stale = false;
+    }
+
+    /// Make the last config of the log the active one.
+    fn useLastConfig(self: *RaftNode) !void {
+        const item = self.configs.last();
+        try self.membership_state.applyConfig(.{ .index = item.index, .term = item.term, .kind = .config, .data = item.data });
+        // Tracked so a new leader can finalize the change if the one that
+        // started it is gone (SEC-0120).
+        self.pending_config_index = if (self.membership_state.is_joint) item.index else 0;
+        if (self.role == .leader) try self.syncReplicationPeers();
+    }
+
+    /// The config in force at `index`; free it with `freeConfig`.
+    fn configAt(self: *RaftNode, index: u64) !rpc.ClusterConfig {
+        return (try mem.MembershipState.deserializeConfig(self.allocator, self.configs.at(index).data)).config;
+    }
+
+    fn freeConfig(self: *RaftNode, cfg: rpc.ClusterConfig) void {
+        self.allocator.free(cfg.voters);
+        self.allocator.free(cfg.voters_outgoing);
+    }
+
+    /// Whether the active config or the last one known to be committed names
+    /// `id`: until a final config is committed, a voter it leaves out may
+    /// still be needed to lead (Raft thesis §4.2.2).
+    fn mayLead(self: *RaftNode, id: u64) !bool {
+        if (mem.isVoter(self.membership_state.config(), id)) return true;
+        if (self.configs.last().index <= self.log.committed) return false;
+        const cfg = try self.configAt(self.log.committed);
+        defer self.freeConfig(cfg);
+        return mem.isVoter(cfg, id);
     }
 
     /// Process an inbound RPC message from another node.
@@ -558,6 +674,7 @@ pub const RaftNode = struct {
 
         self.perf_stats.messages_stepped += 1;
         self.retrySettleSnapshot();
+        if (self.configs_stale) try self.rebuildConfigs();
 
         switch (msg) {
             .request_vote => |rv| try self.handleRequestVote(from, rv),
@@ -579,6 +696,7 @@ pub const RaftNode = struct {
     pub fn tick(self: *RaftNode, pool: ?*tp.ThreadPool) !void {
         self.perf_stats.ticks += 1;
         self.retrySettleSnapshot();
+        if (self.configs_stale) try self.rebuildConfigs();
         if (self.role == .leader) {
             self.election_state.tickHeartbeat();
             if (self.election_state.heartbeatTimeoutElapsed()) {
@@ -597,7 +715,7 @@ pub const RaftNode = struct {
                 if (final_entry) |entry| {
                     // The log keeps its own copy (SEC-0048, SONNY-8470).
                     defer if (entry.data.len > 0) self.allocator.free(entry.data);
-                    try self.log.append(&.{entry});
+                    try self.appendConfig(entry);
                     // Mutate membership state only AFTER log.append succeeds,
                     // preventing Raft §6 safety violation on OOM (SEC-0139).
                     self.membership_state.commitFinalizeChange();
@@ -605,6 +723,7 @@ pub const RaftNode = struct {
                     if (!mem.isVoter(self.membership_state.config(), self.id)) {
                         self.stepdown_index = entry.index;
                     }
+                    self.followNewPeers();
                 }
             }
 
@@ -628,7 +747,7 @@ pub const RaftNode = struct {
                 // change) must not campaign (etcd `promotable`): peers still
                 // in the joint config would elect it, and its first act as
                 // leader is to step down again, starving the real voters.
-                if (!mem.isVoter(self.membership_state.config(), self.id)) {
+                if (!try self.mayLead(self.id)) {
                     self.election_state.resetElectionElapsed();
                     return;
                 }
@@ -762,36 +881,8 @@ pub const RaftNode = struct {
     /// Phase 2: apply committed entries, update membership, stabilize log.
     /// Must be called after advancePersist() completes (PERF-006).
     pub fn advanceApply(self: *RaftNode) !void {
-        // Apply committed config entries to MembershipState (SEC-0073).
-        // This ensures followers (and leaders after restart) update their
-        // voter sets when config change entries are committed.
-        // Reuse entries already collected by ready() instead of slicing
-        // the log a second time (PERF-002).
-        {
-            var had_config = false;
-            for (self.ready_state.pending_committed_entries.items) |entry| {
-                // A snapshot installed after ready() brought a newer config
-                // (SONNY-8470).
-                if (entry.index <= self.log.snapshot_index) continue;
-                if (entry.kind == .config and entry.data.len > 0) {
-                    try self.membership_state.applyConfig(entry);
-                    had_config = true;
-                    // Track joint config index so a new leader can finalize
-                    // the membership change if the original leader crashes
-                    // after the joint entry commits (SEC-0120).
-                    if (self.membership_state.is_joint) {
-                        self.pending_config_index = entry.index;
-                    } else {
-                        self.pending_config_index = 0;
-                    }
-                }
-            }
-            // If config changed and we are leader, sync replication_state
-            // peers to match the new voter set (SEC-0075).
-            if (had_config and self.role == .leader) {
-                try self.syncReplicationPeers();
-            }
-        }
+        // Config entries need nothing here: they count from the moment they
+        // are in the log (`followConfigs`, SONNY-8470).
 
         // Mark applied what the Ready delivered, not everything committed
         // by now: entries committed after ready() (the node stepped in
@@ -826,16 +917,14 @@ pub const RaftNode = struct {
     pub fn snapshotPoint(self: *RaftNode) !SnapshotPoint {
         const index = self.log.applied;
         const term = self.log.term(index) catch 0;
-        const cfg = self.membership_state.config();
-        const voters = try self.allocator.dupe(u64, cfg.voters);
-        errdefer self.allocator.free(voters);
-        const outgoing = try self.allocator.dupe(u64, cfg.voters_outgoing);
+        // Not the active one, which may be newer than `index`.
+        const cfg = try mem.MembershipState.deserializeConfig(self.allocator, self.configs.at(index).data);
         return .{
             .index = index,
             .term = term,
-            .voters = voters,
-            .voters_outgoing = outgoing,
-            .is_joint = cfg.is_joint,
+            .voters = cfg.voters_buf,
+            .voters_outgoing = cfg.voters_outgoing_buf,
+            .is_joint = cfg.config.is_joint,
             .allocator = self.allocator,
         };
     }
@@ -860,7 +949,12 @@ pub const RaftNode = struct {
         self.storage.commitStagedSnapshot(staged) catch |err| return self.savedAfterAll(index, err);
         self.snapshot_state.snapshot_index = index;
         self.snapshot_state.snapshot_term = term;
+        try self.compactLog(index);
+    }
+
+    fn compactLog(self: *RaftNode, index: u64) !void {
         try self.log.compact(index);
+        self.configs.compact(self.log.snapshot_index);
     }
 
     /// Write the snapshot and compact the log in one call, under the node
@@ -870,7 +964,9 @@ pub const RaftNode = struct {
     pub fn reportSnapshot(self: *RaftNode, data: []const u8) !void {
         const last_applied = self.log.applied;
         const applied_term = self.log.term(last_applied) catch 0;
-        const cfg = self.membership_state.config();
+        // Not the active one, which may be newer than `last_applied`.
+        const cfg = try self.configAt(last_applied);
+        defer self.freeConfig(cfg);
 
         // Not saved: not this node's snapshot, ask for it again.
         const old_index = self.snapshot_state.snapshot_index;
@@ -887,7 +983,7 @@ pub const RaftNode = struct {
             self.snapshot_state.snapshot_term = old_term;
             return self.savedAfterAll(last_applied, err);
         };
-        try self.log.compact(last_applied);
+        try self.compactLog(last_applied);
     }
 
     /// Saving the snapshot at `index` failed with `err`. If it went past the
@@ -916,7 +1012,7 @@ pub const RaftNode = struct {
             if (meta.index > self.log.snapshot_index and meta.index <= self.log.applied) {
                 self.snapshot_state.snapshot_index = @max(self.snapshot_state.snapshot_index, meta.index);
                 if (self.snapshot_state.snapshot_index == meta.index) self.snapshot_state.snapshot_term = meta.term;
-                try self.log.compact(meta.index);
+                try self.compactLog(meta.index);
             }
         }
         self.snapshot_unsettled = false;
@@ -979,6 +1075,9 @@ pub const RaftNode = struct {
         self.is_pre_vote_election = false;
         self.consecutive_election_failures = 0;
         self.replication_state = rs;
+        // Elected although the final config leaves it out (`mayLead`): lead
+        // until that is committed.
+        self.stepdown_index = if (mem.isVoter(self.membership_state.config(), self.id)) 0 else noop_index;
         self.election_state.resetHeartbeatElapsed();
         self.perf_stats.became_leader += 1;
     }
@@ -1321,6 +1420,14 @@ pub const RaftNode = struct {
                     self.rejectAppendEntries(msg.leader_id);
                     return false;
                 }
+                // It counts once it is in the log; one that cannot be used
+                // must not get there.
+                if (entry.kind == .config and entry.data.len > 0) {
+                    mem.MembershipState.validateConfig(self.allocator, entry.data) catch {
+                        self.rejectAppendEntries(msg.leader_id);
+                        return false;
+                    };
+                }
             }
         }
 
@@ -1354,6 +1461,7 @@ pub const RaftNode = struct {
         );
 
         if (result) |match_index| {
+            try self.followConfigs(msg.entries);
             self.sendAfterPersist(msg.leader_id, rpc.Message{ .append_entries_response = .{
                 .term = self.current_term,
                 .success = true,
@@ -1447,7 +1555,7 @@ pub const RaftNode = struct {
         if (msg.leader_id == 0) return;
 
         // Reject requests from non-member nodes (SEC-0134).
-        if (!mem.isVoter(self.membership_state.config(), msg.leader_id)) {
+        if (!try self.mayLead(msg.leader_id)) {
             std.log.warn("raft: InstallSnapshot from non-member {d}, ignoring", .{msg.leader_id});
             return;
         }
@@ -1541,13 +1649,13 @@ pub const RaftNode = struct {
             // Apply snapshot config to MembershipState using the centralized
             // validation path (SEC-0073, SEC-0099). Before the log is
             // restored: this can fail, that cannot.
-            if (snapshot_val.metadata.config.voters.len > 0) {
-                try self.membership_state.applySnapshotConfig(snapshot_val.metadata.config);
-            }
+            const config = try self.takeSnapshotConfig(snapshot_val.metadata);
 
             // Restore log state from the snapshot so committed/applied/
             // snapshot_index track the snapshot point (SEC-0090).
             try self.log.restore(snapshot_val);
+            self.configs.reset(config);
+            self.configs_stale = false;
             // If snapshot is in joint consensus, set pending_config_index
             // so the leader can finalize the transition (SEC-0123).
             if (snapshot_val.metadata.config.is_joint) {
@@ -1570,6 +1678,16 @@ pub const RaftNode = struct {
             } });
         }
         observability.endRpcServerSpan(__obs_span, true, 0);
+    }
+
+    /// Use the config of a snapshot that replaces the log (the one in use if
+    /// it has none); returns it for `configs`.
+    fn takeSnapshotConfig(self: *RaftNode, meta: rpc.SnapshotMetadata) !mem.ConfigHistory.Item {
+        const has_config = meta.config.voters.len > 0;
+        const item = try self.configs.encode(meta.index, if (has_config) meta.config else self.membership_state.config());
+        errdefer self.allocator.free(item.data);
+        if (has_config) try self.membership_state.applySnapshotConfig(meta.config);
+        return item;
     }
 
     /// An installed snapshot at `index` replaced the log: do not acknowledge
@@ -1612,10 +1730,10 @@ pub const RaftNode = struct {
             self.allocator.destroy(staged);
         }
         const meta = staged.metadata;
-        if (meta.config.voters.len > 0) {
-            try self.membership_state.applySnapshotConfig(meta.config);
-        }
+        const config = try self.takeSnapshotConfig(meta);
         try self.log.restore(.{ .metadata = meta, .data = &.{} });
+        self.configs.reset(config);
+        self.configs_stale = false;
         self.pending_config_index = if (meta.config.is_joint) meta.index else 0;
         self.ready_state.setStagedSnapshot(staged, self.storage);
         self.dropReplacedAcks(meta.index);

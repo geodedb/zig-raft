@@ -150,8 +150,39 @@ pub const MembershipState = struct {
     /// Validates deserialized voter sets for empty sets, zero IDs, and
     /// duplicates before applying (SEC-0053).
     pub fn applyConfig(self: *MembershipState, entry: rpc.Entry) !void {
-        var parsed = try deserializeVoters(self.allocator, entry.data);
+        var parsed = try parseConfig(self.allocator, entry.data);
         defer parsed.deinit();
+
+        // Perform all fallible copies before mutating state.
+        var new_voters = std.ArrayList(u64).empty;
+        try new_voters.appendSlice(self.allocator, parsed.voters);
+        errdefer new_voters.deinit(self.allocator);
+
+        var new_outgoing = std.ArrayList(u64).empty;
+        if (parsed.is_joint) {
+            try new_outgoing.appendSlice(self.allocator, parsed.voters_outgoing);
+        }
+
+        // All allocations succeeded — now mutate state (infallible from here).
+        self.voters.deinit(self.allocator);
+        self.voters = new_voters;
+
+        self.voters_outgoing.deinit(self.allocator);
+        self.voters_outgoing = new_outgoing;
+
+        self.is_joint = parsed.is_joint;
+        self.pending_config_change = parsed.is_joint;
+    }
+
+    /// error.InvalidData unless `applyConfig` would accept `data`.
+    pub fn validateConfig(allocator: std.mem.Allocator, data: []const u8) !void {
+        var parsed = try parseConfig(allocator, data);
+        parsed.deinit();
+    }
+
+    fn parseConfig(allocator: std.mem.Allocator, data: []const u8) !DeserializedConfig {
+        var parsed = try deserializeVoters(allocator, data);
+        errdefer parsed.deinit();
 
         // Semantic validation of deserialized config (SEC-0053).
         if (parsed.voters.len == 0) return error.InvalidData;
@@ -176,26 +207,7 @@ pub const MembershipState = struct {
                 }
             }
         }
-
-        // Perform all fallible copies before mutating state.
-        var new_voters = std.ArrayList(u64).empty;
-        try new_voters.appendSlice(self.allocator, parsed.voters);
-        errdefer new_voters.deinit(self.allocator);
-
-        var new_outgoing = std.ArrayList(u64).empty;
-        if (parsed.is_joint) {
-            try new_outgoing.appendSlice(self.allocator, parsed.voters_outgoing);
-        }
-
-        // All allocations succeeded — now mutate state (infallible from here).
-        self.voters.deinit(self.allocator);
-        self.voters = new_voters;
-
-        self.voters_outgoing.deinit(self.allocator);
-        self.voters_outgoing = new_outgoing;
-
-        self.is_joint = parsed.is_joint;
-        self.pending_config_change = parsed.is_joint;
+        return parsed;
     }
 
     /// Apply a snapshot config to membership state (SEC-0099).
@@ -396,6 +408,81 @@ pub const MembershipState = struct {
             .voters_buf = parsed.voters,
             .voters_outgoing_buf = parsed.voters_outgoing,
         };
+    }
+};
+
+/// The configurations a node's log holds: the one it starts with (from its
+/// snapshot, or the static one) and every config entry after it. A node uses
+/// the last one, committed or not (Raft §6), and the one before it when that
+/// entry is replaced (SONNY-8470).
+pub const ConfigHistory = struct {
+    /// Ascending; the first is at or below the log's snapshot index.
+    items: std.ArrayList(Item) = .empty,
+    allocator: std.mem.Allocator,
+
+    pub const Item = struct {
+        index: u64,
+        term: u64,
+        /// Owned, as in a config entry.
+        data: []u8,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, index: u64, cfg: rpc.ClusterConfig) !ConfigHistory {
+        var self: ConfigHistory = .{ .allocator = allocator };
+        errdefer self.deinit();
+        try self.items.ensureUnusedCapacity(allocator, 1);
+        self.items.appendAssumeCapacity(try self.encode(index, cfg));
+        return self;
+    }
+
+    pub fn deinit(self: *ConfigHistory) void {
+        for (self.items.items) |item| self.allocator.free(item.data);
+        self.items.deinit(self.allocator);
+    }
+
+    pub fn encode(self: *ConfigHistory, index: u64, cfg: rpc.ClusterConfig) !Item {
+        return .{ .index = index, .term = 0, .data = try MembershipState.serializeConfig(self.allocator, cfg) };
+    }
+
+    pub fn last(self: *const ConfigHistory) Item {
+        return self.items.items[self.items.items.len - 1];
+    }
+
+    /// The config in force at `index`.
+    pub fn at(self: *const ConfigHistory, index: u64) Item {
+        var i = self.items.items.len - 1;
+        while (i > 0 and self.items.items[i].index > index) i -= 1;
+        return self.items.items[i];
+    }
+
+    /// Note a config entry of the log (nothing for any other entry, and for
+    /// one noted before).
+    pub fn note(self: *ConfigHistory, entry: rpc.Entry) !void {
+        if (entry.kind != .config or entry.data.len == 0 or entry.index <= self.last().index) return;
+        try self.items.ensureUnusedCapacity(self.allocator, 1);
+        self.items.appendAssumeCapacity(.{
+            .index = entry.index,
+            .term = entry.term,
+            .data = try self.allocator.dupe(u8, entry.data),
+        });
+    }
+
+    pub fn dropLast(self: *ConfigHistory) void {
+        self.allocator.free(self.items.pop().?.data);
+    }
+
+    /// The log now starts after `snapshot_index`.
+    pub fn compact(self: *ConfigHistory, snapshot_index: u64) void {
+        while (self.items.items.len > 1 and self.items.items[1].index <= snapshot_index) {
+            self.allocator.free(self.items.orderedRemove(0).data);
+        }
+    }
+
+    /// Start over from `item`, taking it.
+    pub fn reset(self: *ConfigHistory, item: Item) void {
+        while (self.items.items.len > 1) self.dropLast();
+        self.allocator.free(self.items.items[0].data);
+        self.items.items[0] = item;
     }
 };
 
