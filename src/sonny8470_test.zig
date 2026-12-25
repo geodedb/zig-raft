@@ -1037,3 +1037,29 @@ test "SONNY-8470: a config change with more voters than a peer accepts is refuse
     try testing.expect(!n.membership_state.is_joint);
     try n.proposeConfigChange(ids[0..mem.MAX_VOTERS_PER_SET]);
 }
+
+test "SONNY-8470: a pre-vote from a node with a lower term counts" {
+    var stores: [2]stg.InMemoryStorage = .{ stg.InMemoryStorage.init(alloc), stg.InMemoryStorage.init(alloc) };
+    defer for (&stores) |*ms| ms.deinit();
+    try stores[0].storage().saveHardState(.{ .current_term = 9, .voted_for = null });
+    try stores[1].storage().saveHardState(.{ .current_term = 2, .voted_for = null });
+    var ahead = try RaftNode.init(alloc, .{ .id = 1, .peers = &.{ 2, 3 }, .rng_seed = 1 }, stores[0].storage());
+    defer ahead.deinit();
+    var behind = try RaftNode.init(alloc, .{ .id = 2, .peers = &.{ 1, 3 }, .rng_seed = 2 }, stores[1].storage());
+    defer behind.deinit();
+    while (ahead.role == .follower) try ahead.tick(null);
+    try testing.expect(ahead.is_pre_vote_election);
+    const asks = try ahead.ready();
+    try testing.expectEqual(@as(u64, 2), asks.messages[0].to);
+    try behind.step(1, asks.messages[0].msg);
+    const rd = try behind.ready();
+    try ahead.step(2, rd.messages[0].msg);
+    try ahead.advance();
+    // On to the real election.
+    try testing.expect(!ahead.is_pre_vote_election);
+    try testing.expectEqual(@as(u64, 10), ahead.current_term);
+    // It promised nothing.
+    try testing.expectEqual(@as(u64, 2), behind.current_term);
+    try testing.expectEqual(@as(?u64, null), behind.voted_for);
+    try behind.advance();
+}
