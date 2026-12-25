@@ -269,6 +269,7 @@ pub const FileStorage = struct {
         .appendStagedSnapshot = typeErasedAppendStagedSnapshot,
         .syncStagedSnapshot = typeErasedSyncStagedSnapshot,
         .loadSnapshotMetadata = typeErasedLoadSnapshotMetadata,
+        .prepareReads = typeErasedPrepareReads,
     };
 
     // ========================================================================
@@ -322,9 +323,7 @@ pub const FileStorage = struct {
         try self.truncateFrom(first_new_index);
 
         // Ensure WAL is open.
-        if (self.wal_log == null) {
-            self.wal_log = try self.openWal();
-        }
+        try self.reopenWal();
 
         // Records the index does not know are left from an append that
         // failed after writing them, or from a log a snapshot replaced. They
@@ -386,6 +385,15 @@ pub const FileStorage = struct {
         }
     }
 
+    /// Open the log again after a failed write closed it.
+    fn reopenWal(self: *FileStorage) !void {
+        if (self.wal_log == null) self.wal_log = try self.openWal();
+    }
+
+    pub fn prepareReads(self: *FileStorage) !void {
+        if (self.index.items.len > 0) try self.reopenWal();
+    }
+
     pub fn entriesImpl(self: *FileStorage, lo: u64, hi: u64) ![]rpc.Entry {
         if (lo <= self.snapshot_index) return stg.StorageError.Compacted;
         if (lo >= hi) return &[_]rpc.Entry{};
@@ -397,8 +405,8 @@ pub const FileStorage = struct {
         // The log has a gap: never hand out a range with entries missing.
         if (count != hi - lo) return stg.StorageError.Unavailable;
 
-        // Closed by a failed append.
-        if (self.wal_log == null) self.wal_log = try self.openWal();
+        // Closed by a failed write until `prepareReads` or the next append.
+        if (self.wal_log == null) return stg.StorageError.Unavailable;
         const result = try self.allocator.alloc(rpc.Entry, count);
         var read_count: usize = 0;
         errdefer {
@@ -1296,6 +1304,11 @@ pub const FileStorage = struct {
     // ========================================================================
     // Type-erased vtable wrappers
     // ========================================================================
+
+    fn typeErasedPrepareReads(ptr: *anyopaque) anyerror!void {
+        const self: *FileStorage = @ptrCast(@alignCast(ptr));
+        return self.prepareReads();
+    }
 
     pub fn loadHardStateImpl(self: *FileStorage) anyerror!state.HardState {
         return self.hard_state;

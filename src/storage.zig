@@ -51,6 +51,8 @@ pub const Storage = struct {
         /// The config slices are owned (`freeSnapshotMetadata`). Null falls
         /// back to `loadSnapshot`.
         loadSnapshotMetadata: ?*const fn (*anyopaque) anyerror!?rpc.SnapshotMetadata = null,
+        /// Optional: get ready for `entries`; see `prepareReads`.
+        prepareReads: ?*const fn (*anyopaque) anyerror!void = null,
     };
 
     pub fn saveHardState(self: Storage, hs: state.HardState) anyerror!void {
@@ -70,6 +72,14 @@ pub const Storage = struct {
     /// views into their own buffers.
     pub fn entries(self: Storage, lo: u64, hi: u64) anyerror![]rpc.Entry {
         return self.vtable.entries(self.ptr, lo, hi);
+    }
+
+    /// Called under the node lock before entries are read, which a leader
+    /// does on several threads of a pool at once: `entries` and `term` must
+    /// change nothing they share. Open or repair here what they need
+    /// (SONNY-8470).
+    pub fn prepareReads(self: Storage) anyerror!void {
+        if (self.vtable.prepareReads) |f| try f(self.ptr);
     }
 
     pub fn term(self: Storage, index: u64) anyerror!u64 {

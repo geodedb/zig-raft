@@ -605,6 +605,7 @@ pub const RaftNode = struct {
 
     /// Bring `configs` up to the log; those up to `through` are right.
     fn rebuildConfigs(self: *RaftNode, through: u64) !void {
+        self.prepareReads();
         _ = try self.dropReplacedConfigs(through);
         try readConfigs(&self.configs, &self.log, through);
         try self.useLastConfig();
@@ -729,6 +730,7 @@ pub const RaftNode = struct {
 
         self.perf_stats.messages_stepped += 1;
         self.retrySettleSnapshot();
+        self.prepareReads();
         _ = try self.currentConfigs();
 
         switch (msg) {
@@ -751,6 +753,7 @@ pub const RaftNode = struct {
     pub fn tick(self: *RaftNode, pool: ?*tp.ThreadPool) !void {
         self.perf_stats.ticks += 1;
         self.retrySettleSnapshot();
+        self.prepareReads();
         _ = try self.currentConfigs();
         if (self.role == .leader) {
             self.election_state.tickHeartbeat();
@@ -836,6 +839,7 @@ pub const RaftNode = struct {
         // would add the committed entries again (and could move the slice the
         // previous Ready handed out) (SONNY-6611).
         if (self.ready_state.has_pending_ready) return error.ReadyNotAdvanced;
+        self.prepareReads();
 
         // Collect committed entries.
         if (self.log.committed > self.log.applied) {
@@ -1074,6 +1078,13 @@ pub const RaftNode = struct {
         if (!self.snapshot_unsettled) return;
         self.settleSnapshot() catch |err| {
             std.log.warn("raft: cannot read the storage's snapshot: {s}", .{@errorName(err)});
+        };
+    }
+
+    /// On the calling thread, before any thread of a pool reads the log.
+    fn prepareReads(self: *RaftNode) void {
+        self.storage.prepareReads() catch |err| {
+            std.log.warn("raft: the storage's log cannot be read: {s}", .{@errorName(err)});
         };
     }
 
