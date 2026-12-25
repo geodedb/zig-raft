@@ -196,6 +196,9 @@ pub const RaftNode = struct {
     /// advanceApply: a vote or term that came after it is still to be saved
     /// (SONNY-8470).
     persisted_hard_state: ?st.HardState = null,
+    /// advancePersist() of the current Ready succeeded: its messages may be
+    /// on their way (SONNY-8470).
+    entries_persisted: bool = false,
     ready_state: rd.ReadyState,
     config: Config,
     transport: ?trans.Transport,
@@ -743,6 +746,7 @@ pub const RaftNode = struct {
                 self.persisted_through = .{ .index = last.index, .term = last.term };
             }
         }
+        self.entries_persisted = true;
     }
 
     /// Phase 2: apply committed entries, update membership, stabilize log.
@@ -789,6 +793,7 @@ pub const RaftNode = struct {
         // Advance ready state.
         self.ready_state.advance(self.persisted_hard_state orelse self.ready_state.prev_hard_state);
         self.persisted_hard_state = null;
+        self.entries_persisted = false;
 
         // Stabilize the entries advancePersist wrote.
         if (self.persisted_through) |last| {
@@ -1411,11 +1416,21 @@ pub const RaftNode = struct {
         // (SONNY-6666): every committed entry matches the leader's, so it
         // holds that state already. Installing it moved commit and apply
         // backwards and dropped the committed entries after it (Raft §7:
-        // retain the entries following it and reply). One exactly at the
-        // commit index moves nothing back and is still installed.
+        // retain the entries following it and reply).
+        //
+        // Likewise one whose last entry the log holds: everything up to it is
+        // committed, and the entries after it, which this follower may have
+        // acknowledged, stay (SONNY-8470).
+        if (try self.log.holds(msg.last_included_index, msg.last_included_term)) {
+            self.log.commitTo(msg.last_included_index);
+        }
         const snap_held = @max(self.log.snapshot_index, self.snapshot_state.snapshot_index);
         const held = @max(snap_held, self.log.committed);
-        if ((snap_held > 0 and msg.last_included_index <= snap_held) or msg.last_included_index < self.log.committed) {
+        if (held > 0 and msg.last_included_index <= held) {
+            // Nor is one still arriving needed any more.
+            if (self.snapshot_state.pending_snapshot) |pending| {
+                if (pending.last_included_index <= held) self.snapshot_state.clearPending();
+            }
             if (msg.offset == 0 or msg.done) {
                 self.sendAfterPersist(msg.leader_id, rpc.Message{ .install_snapshot_response = .{
                     .term = self.current_term,
@@ -1485,6 +1500,7 @@ pub const RaftNode = struct {
             // errdefer will not fire on normal return since setSnapshot is
             // infallible.
             self.ready_state.setSnapshot(snapshot_val);
+            self.dropReplacedAcks(snapshot_val.metadata.index);
             self.perf_stats.snapshots_installed += 1;
             self.sendAfterPersist(msg.leader_id, rpc.Message{ .install_snapshot_response = .{
                 .term = self.current_term,
@@ -1493,6 +1509,15 @@ pub const RaftNode = struct {
             } });
         }
         observability.endRpcServerSpan(__obs_span, true, 0);
+    }
+
+    /// An installed snapshot at `index` replaced the log: do not acknowledge
+    /// entries that are gone (SONNY-8470).
+    fn dropReplacedAcks(self: *RaftNode, index: u64) void {
+        self.ready_state.dropAcksAbove(index);
+        // advancePersist() of the current Ready will not write its entries
+        // any more either (`hasPendingSnapshot`).
+        if (self.ready_state.has_pending_ready and !self.entries_persisted) self.ready_state.voidReadyAcks();
     }
 
     fn refuseChunk(self: *RaftNode, msg: rpc.InstallSnapshot, err: anyerror) void {
@@ -1532,6 +1557,7 @@ pub const RaftNode = struct {
         try self.log.restore(.{ .metadata = meta, .data = &.{} });
         self.pending_config_index = if (meta.config.is_joint) meta.index else 0;
         self.ready_state.setStagedSnapshot(staged, self.storage);
+        self.dropReplacedAcks(meta.index);
         self.perf_stats.snapshots_installed += 1;
         self.sendAfterPersist(msg.leader_id, rpc.Message{ .install_snapshot_response = .{
             .term = self.current_term,

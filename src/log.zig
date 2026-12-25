@@ -357,6 +357,13 @@ pub const RaftLog = struct {
         return t == term_val;
     }
 
+    /// `matchTerm` that reports a failed read of an entry the log has,
+    /// instead of taking it for a mismatch (SONNY-8470).
+    pub fn holds(self: *RaftLog, index: u64, term_val: u64) !bool {
+        if (index < self.snapshot_index or index > self.lastIndex()) return false;
+        return try self.term(index) == term_val;
+    }
+
     pub fn isUpToDate(self: *RaftLog, last_log_index: u64, last_log_term: u64) bool {
         const our_term = self.lastTerm();
         const our_index = self.lastIndex();

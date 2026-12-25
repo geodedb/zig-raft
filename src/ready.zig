@@ -151,6 +151,31 @@ pub const ReadyState = struct {
         try self.pending_messages.append(self.allocator, .{ .to = to, .msg = msg });
     }
 
+    /// Forget queued acknowledgements of entries above `index` (SONNY-8470).
+    pub fn dropAcksAbove(self: *ReadyState, index: u64) void {
+        var kept: usize = 0;
+        for (self.pending_messages.items) |out| {
+            if (out.msg == .append_entries_response) {
+                const r = out.msg.append_entries_response;
+                if (r.success and r.match_index > index) continue;
+            }
+            self.pending_messages.items[kept] = out;
+            kept += 1;
+        }
+        self.pending_messages.shrinkRetainingCapacity(kept);
+    }
+
+    /// Make the current Ready's acknowledgements claim nothing. In place:
+    /// the consumer holds the slice, but sends none of it before
+    /// advancePersist() returns (SONNY-8470).
+    pub fn voidReadyAcks(self: *ReadyState) void {
+        for (self.ready_messages.items) |*out| {
+            if (out.msg != .append_entries_response) continue;
+            const r = &out.msg.append_entries_response;
+            if (r.success) r.match_index = 0;
+        }
+    }
+
     /// Queue a snapshot send for the next Ready (SONNY-6653).
     pub fn addSnapshotSend(self: *ReadyState, send: SnapshotSend) !void {
         try self.pending_snapshot_sends.append(self.allocator, send);
