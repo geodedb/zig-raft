@@ -199,6 +199,9 @@ pub const RaftNode = struct {
     /// advancePersist() of the current Ready succeeded: its messages may be
     /// on their way (SONNY-8470).
     entries_persisted: bool = false,
+    /// Saving a snapshot failed: the storage may hold it all the same, and
+    /// the log then has to follow (`settleSnapshot`, SONNY-8470).
+    snapshot_unsettled: bool = false,
     ready_state: rd.ReadyState,
     config: Config,
     transport: ?trans.Transport,
@@ -698,6 +701,11 @@ pub const RaftNode = struct {
     /// announce the vote, term and entries just persisted (SONNY-6592). If
     /// it fails, do not send them.
     pub fn advancePersist(self: *RaftNode) !void {
+        // Tried again each cycle; a storage with an unfinished commit
+        // refuses the writes below itself.
+        if (self.snapshot_unsettled) self.settleSnapshot() catch |err| {
+            std.log.warn("raft: cannot read the storage's snapshot: {s}", .{@errorName(err)});
+        };
         const hs = self.currentHardState();
 
         // Persist a follower-installed snapshot to durable storage BEFORE any
@@ -847,7 +855,7 @@ pub const RaftNode = struct {
         const term = self.log.term(index) catch return error.SnapshotOutOfDate;
         if (term != staged.metadata.term) return error.SnapshotTermMismatch;
 
-        try self.storage.commitStagedSnapshot(staged);
+        self.storage.commitStagedSnapshot(staged) catch |err| return self.savedAfterAll(index, err);
         self.snapshot_state.snapshot_index = index;
         self.snapshot_state.snapshot_term = term;
         try self.log.compact(index);
@@ -875,9 +883,32 @@ pub const RaftNode = struct {
         self.storage.saveSnapshot(snapshot_val) catch |err| {
             self.snapshot_state.snapshot_index = old_index;
             self.snapshot_state.snapshot_term = old_term;
-            return err;
+            return self.savedAfterAll(last_applied, err);
         };
         try self.log.compact(last_applied);
+    }
+
+    /// Saving the snapshot at `index` failed with `err`. If it went past the
+    /// storage's commit point, the entries it covers are gone there whatever
+    /// was returned: go on with the snapshot (SONNY-8470).
+    fn savedAfterAll(self: *RaftNode, index: u64, err: anyerror) !void {
+        self.snapshot_unsettled = true;
+        self.settleSnapshot() catch return err;
+        if (self.log.snapshot_index < index) return err;
+    }
+
+    /// Bring the log to the storage's snapshot (reading its metadata
+    /// finishes a commit that was interrupted).
+    fn settleSnapshot(self: *RaftNode) !void {
+        if (try self.storage.loadSnapshotMetadata(self.allocator)) |meta| {
+            defer stg.freeSnapshotMetadata(self.allocator, meta);
+            if (meta.index > self.log.snapshot_index and meta.index <= self.log.applied) {
+                self.snapshot_state.snapshot_index = @max(self.snapshot_state.snapshot_index, meta.index);
+                if (self.snapshot_state.snapshot_index == meta.index) self.snapshot_state.snapshot_term = meta.term;
+                try self.log.compact(meta.index);
+            }
+        }
+        self.snapshot_unsettled = false;
     }
 
     // -----------------------------------------------------------------------
