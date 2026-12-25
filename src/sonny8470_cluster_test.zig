@@ -9,15 +9,18 @@
 //! committed is in every later leader's log, and every node applies the same
 //! entries. At the end the cluster must converge.
 //!
-//! RAFT_SEEDS (count) and RAFT_SEED (first) select the runs.
+//! RAFT_SEEDS (count) and RAFT_SEED (first) select the runs; RAFT_POOL=1 ticks
+//! every cluster with a thread pool.
 
 const std = @import("std");
+const tp = @import("thread_pool");
 const rpc = @import("rpc.zig");
 const stg = @import("storage.zig");
 const node_mod = @import("node.zig");
 const trans = @import("transport.zig");
 const fstg = @import("file_storage.zig");
 const cluster = @import("cluster_testing.zig");
+const mem = @import("membership.zig");
 
 const RaftNode = node_mod.RaftNode;
 const FileStorage = fstg.FileStorage;
@@ -46,6 +49,8 @@ const Options = struct {
     steps: u32 = 1500,
     staged: bool,
     config_changes: bool = false,
+    /// Leaders build their messages on a thread pool.
+    pool: bool = false,
 };
 
 const Sim = struct {
@@ -63,6 +68,7 @@ const Sim = struct {
     hold_snapshots: u32 = 0,
     /// Percent of messages lost on arrival.
     lose: u32 = 0,
+    pool: ?*tp.ThreadPool = null,
 
     fn rand(self: *Sim) std.Random {
         return self.prng.random();
@@ -298,7 +304,7 @@ const Sim = struct {
         switch (self.rand().weightedIndex(u32, &self.weights)) {
             0 => try self.deliverTo(id),
             1 => {
-                try n.raft.tick(null);
+                try n.raft.tick(self.pool);
                 try self.check(id);
             },
             2 => try self.cycle(id, true),
@@ -327,7 +333,7 @@ const Sim = struct {
         var round: u32 = 0;
         while (round < 3000) : (round += 1) {
             for (1..self.opt.nodes + 1) |id| {
-                try self.nodes[id].raft.tick(null);
+                try self.nodes[id].raft.tick(self.pool);
                 try self.check(id);
                 try self.cycle(id, false);
             }
@@ -352,7 +358,9 @@ const Sim = struct {
         return error.DidNotConverge;
     }
 
-    /// The voters of the newest leader's config all applied everything.
+    /// The voters of the newest leader's config all applied everything. Not
+    /// one that needs a snapshot from a leader its own config does not name:
+    /// it refuses that (SEC-0134) until another node leads.
     fn converged(self: *Sim) bool {
         var leader: ?*RaftNode = null;
         for (1..self.opt.nodes + 1) |id| {
@@ -362,6 +370,8 @@ const Sim = struct {
         const l = leader orelse return false;
         if (l.membership_state.is_joint or l.log.committed != l.log.lastIndex()) return false;
         for (l.membership_state.voters.items) |id| {
+            const r = &self.nodes[id].raft;
+            if (r.log.lastIndex() < l.log.snapshot_index and !mem.isVoter(r.membership_state.config(), l.id)) continue;
             if (self.nodes[id].sm.items.len != self.committed.items.len) return false;
         }
         return self.committed.items.len == l.log.committed;
@@ -380,6 +390,12 @@ fn runSeed(seed: u64, opt: Options) !void {
     defer sim.committed.deinit(alloc);
     sim.router.init(alloc);
     defer sim.router.deinit();
+    var pool: tp.ThreadPool = undefined;
+    if (opt.pool or setting("RAFT_POOL", 0) != 0) {
+        pool = try tp.ThreadPool.init(alloc, .{ .max_threads = 2 });
+        sim.pool = &pool;
+    }
+    defer if (sim.pool) |p| p.deinit();
     var made: u64 = 0;
     defer for (1..made + 1) |id| {
         sim.stop(id);
@@ -423,7 +439,7 @@ fn runSeeds(opt: Options) !void {
 }
 
 test "SONNY-8470: random schedules lose no committed entry (snapshots received in memory)" {
-    try runSeeds(.{ .staged = false });
+    try runSeeds(.{ .staged = false, .pool = true });
 }
 
 test "SONNY-8470: random schedules lose no committed entry (snapshots received into files)" {
