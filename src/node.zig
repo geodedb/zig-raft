@@ -1319,6 +1319,22 @@ pub const RaftNode = struct {
     /// Attempt to append entries to the log and send the appropriate response
     /// (success with match_index, or failure with conflict info).
     fn applyAppendEntries(self: *RaftNode, msg: rpc.AppendEntries) !void {
+        // The snapshot covers the entry before these: the leader does not
+        // know how far this follower is (an acknowledgement was lost). The
+        // term it asks about is compacted away, but every committed entry
+        // matches the leader's: say so. A rejection here left the leader
+        // sending the same entries for good (SONNY-8470).
+        if (msg.prev_log_index < self.log.snapshot_index) {
+            self.sendAfterPersist(msg.leader_id, rpc.Message{ .append_entries_response = .{
+                .term = self.current_term,
+                .success = true,
+                .match_index = self.log.committed,
+                .conflict_index = 0,
+                .conflict_term = 0,
+            } });
+            return;
+        }
+
         const result = try self.log.maybeAppend(
             msg.prev_log_index,
             msg.prev_log_term,
