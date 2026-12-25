@@ -107,6 +107,8 @@ pub const RaftLog = struct {
         return self.firstUnstableIndex() - 1;
     }
 
+    /// 0 if it cannot be read: do not decide by it which log is newer; use
+    /// `term(lastIndex())` (SONNY-8470).
     pub fn lastTerm(self: *RaftLog) u64 {
         return self.term(self.lastIndex()) catch 0;
     }
@@ -204,11 +206,13 @@ pub const RaftLog = struct {
         var conflict_idx: u64 = 0;
         for (entries, 0..) |entry, i| {
             const idx = std.math.add(u64, first_new_index, i) catch return error.Overflow;
-            const existing_term = self.term(idx) catch {
+            if (idx > self.lastIndex()) {
                 // Entry doesn't exist, append from here.
                 conflict_idx = idx;
                 break;
-            };
+            }
+            // One that cannot be read is no conflict (SONNY-8470).
+            const existing_term = try self.term(idx);
             if (existing_term != entry.term) {
                 conflict_idx = idx;
                 break;
@@ -304,7 +308,7 @@ pub const RaftLog = struct {
         if (compact_index <= self.snapshot_index) return;
 
         // Capture term before mutating state (SEC-0084).
-        const new_snapshot_term = self.term(compact_index) catch self.snapshot_term;
+        const new_snapshot_term = try self.term(compact_index);
 
         // Call storage.compact() BEFORE mutating local state so that
         // a storage failure leaves RaftLog consistent (SEC-0084).
@@ -365,7 +369,7 @@ pub const RaftLog = struct {
     }
 
     pub fn isUpToDate(self: *RaftLog, last_log_index: u64, last_log_term: u64) bool {
-        const our_term = self.lastTerm();
+        const our_term = self.term(self.lastIndex()) catch return false;
         const our_index = self.lastIndex();
         if (last_log_term != our_term) return last_log_term > our_term;
         return last_log_index >= our_index;

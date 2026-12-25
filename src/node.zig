@@ -1061,7 +1061,7 @@ pub const RaftNode = struct {
             .term = request_term,
             .candidate_id = self.id,
             .last_log_index = self.log.lastIndex(),
-            .last_log_term = self.log.lastTerm(),
+            .last_log_term = try self.log.term(self.log.lastIndex()),
             .pre_vote = pre_vote,
         } };
 
@@ -1133,7 +1133,7 @@ pub const RaftNode = struct {
             msg.last_log_index,
             msg.last_log_term,
             self.log.lastIndex(),
-            self.log.lastTerm(),
+            try self.log.term(self.log.lastIndex()),
             msg.pre_vote,
         );
 
