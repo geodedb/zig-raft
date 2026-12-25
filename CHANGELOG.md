@@ -7,9 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The active config (`RaftNode.membership_state`) is that of the newest config entry in the log, committed or not, on followers too; before, followers changed it when they applied the entry. It is worked out again when entries are replaced, a snapshot is installed, or the node restarts. A snapshot carries the config at its own index. The formats on disk and on the wire are unchanged (SONNY-8470).
+- `FileStorage.init` syncs the log and the directories it opens (SONNY-8470).
+- `proposeConfigChange` returns `error.InvalidData` for no voters or more than 255 (SONNY-8470).
+
 ### Fixed
 
 - Memory ownership, index checks and durability on error paths of the storage, the log and snapshots (SONNY-8470).
+- Consistency of log and snapshot: a follower keeps the entries after a snapshot its log already reaches, stored entries that did not change are not rewritten, and the log follows a snapshot whose save reported an error (SONNY-8470).
+- Catching up: a follower whose log starts after the entries it is sent answers with its commit index, and a pre-vote from a node with a lower term counts (SONNY-8470).
 
 ## [0.2.9] - 2026-12-21
 
