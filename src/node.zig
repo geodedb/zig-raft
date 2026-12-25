@@ -79,6 +79,11 @@ pub const SnapshotPoint = struct {
     }
 };
 
+/// What one Ready carries of the committed entries: after a restart the whole
+/// log can be waiting.
+const MAX_READY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_READY_ENTRIES: u64 = 64 * 1024;
+
 pub const Config = struct {
     id: u64,
     peers: []const u64,
@@ -851,27 +856,7 @@ pub const RaftNode = struct {
         self.prepareReads();
 
         // Collect committed entries.
-        if (self.log.committed > self.log.applied) {
-            // Checked overflow: applied + 1, committed + 1 (SEC-0071).
-            const slice_lo = std.math.add(u64, self.log.applied, 1) catch return error.Overflow;
-            const slice_hi = std.math.add(u64, self.log.committed, 1) catch return error.Overflow;
-
-            // Always a copy the Ready owns. Lending the unstable entries
-            // (PERF-003) left them to be freed under the consumer when
-            // another thread installed a snapshot between ready() and
-            // advance() (SONNY-6666).
-            const entries = try self.log.slice(
-                slice_lo,
-                slice_hi,
-            );
-            // The Ready owns the slice and its data until advance(); it is
-            // freed here only if handing it over failed (SEC-0117,
-            // SONNY-6592).
-            errdefer rpc.freeEntries(self.allocator, entries);
-            try self.ready_state.addOwnedCommittedEntries(entries);
-            // advanceApply marks applied exactly what this Ready delivers.
-            self.ready_applied_hi = self.log.committed;
-        }
+        try self.collectCommitted();
 
         // Check shouldSnapshot.
         if (self.snapshot_state.shouldSnapshot(self.log.lastIndex())) {
@@ -879,6 +864,45 @@ pub const RaftNode = struct {
         }
 
         return try self.ready_state.ready(self.currentHardState());
+    }
+
+    /// Add the committed entries not yet applied to the next Ready, up to
+    /// about MAX_READY_BYTES of data; the rest follows in later Readys.
+    fn collectCommitted(self: *RaftNode) !void {
+        // Checked overflow: applied + 1, committed + 1 (SEC-0071).
+        const first = std.math.add(u64, self.log.applied, 1) catch return error.Overflow;
+        const end = std.math.add(u64, self.log.committed, 1) catch return error.Overflow;
+        var lo = first;
+        var bytes: u64 = 0;
+        // Reads grow by the size of the entries before.
+        var count: u64 = 16;
+        while (lo < end and bytes < MAX_READY_BYTES and lo - first < MAX_READY_ENTRIES) {
+            const hi = @min(lo +| count, end);
+            // Always a copy the Ready owns. Lending the unstable entries
+            // (PERF-003) left them to be freed under the consumer when
+            // another thread installed a snapshot between ready() and
+            // advance() (SONNY-6666).
+            self.addCommitted(lo, hi, &bytes) catch |err| {
+                // The Ready delivers those before.
+                if (lo > first) return;
+                return err;
+            };
+            // advanceApply marks applied exactly what this Ready delivers.
+            self.ready_applied_hi = hi - 1;
+            lo = hi;
+            const average = bytes / (lo - first) + 1;
+            count = std.math.clamp((MAX_READY_BYTES -| bytes) / average, 1, count * 16);
+        }
+    }
+
+    fn addCommitted(self: *RaftNode, lo: u64, hi: u64, bytes: *u64) !void {
+        const entries = try self.log.slice(lo, hi);
+        // The Ready owns the slice and its data until advance(); it is
+        // freed here only if handing it over failed (SEC-0117,
+        // SONNY-6592).
+        errdefer rpc.freeEntries(self.allocator, entries);
+        try self.ready_state.addOwnedCommittedEntries(entries);
+        for (entries) |entry| bytes.* += entry.data.len;
     }
 
     /// Convenience method that calls advancePersist() then advanceApply().
