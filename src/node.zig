@@ -918,6 +918,7 @@ pub const RaftNode = struct {
     /// announce the vote, term and entries just persisted (SONNY-6592). If
     /// it fails, do not send them.
     pub fn advancePersist(self: *RaftNode) !void {
+        self.entries_persisted = false;
         self.retrySettleSnapshot();
         const hs = self.currentHardState();
 
@@ -971,8 +972,12 @@ pub const RaftNode = struct {
     }
 
     /// Phase 2: apply committed entries, update membership, stabilize log.
-    /// Must be called after advancePersist() completes (PERF-006).
+    /// Must be called after advancePersist() completes (PERF-006);
+    /// error.ReadyNotPersisted if that has not succeeded for this Ready: call
+    /// it again first.
     pub fn advanceApply(self: *RaftNode) !void {
+        if (!self.entries_persisted) return error.ReadyNotPersisted;
+
         // Config entries need nothing here: they count from the moment they
         // are in the log (`followConfigs`, SONNY-8470).
 
