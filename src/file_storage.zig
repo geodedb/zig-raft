@@ -147,11 +147,13 @@ pub const FileStorage = struct {
         // The nearest directory that is there already: the ones below it are
         // about to be created.
         var found = dir_path;
-        while (parentOf(found).len < found.len) : (found = parentOf(found)) {
+        while (true) {
             if (std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), found, .{})) |_| break else |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
             }
+            if (std.mem.eql(u8, parentOf(found), found)) break;
+            found = parentOf(found);
         }
         var dir = try std.Io.Dir.cwd().createDirPathOpen(std.Io.Threaded.global_single_threaded.io(), dir_path, .{});
         errdefer dir.close(std.Io.Threaded.global_single_threaded.io());
@@ -189,10 +191,20 @@ pub const FileStorage = struct {
         // first; so must those of the directories just created (SONNY-8470).
         try fs.syncDir();
         var made = dir_path;
-        while (made.len > found.len) {
+        while (!std.mem.eql(u8, made, found)) {
             made = parentOf(made);
             try syncDirAt(std.posix.AT.FDCWD, made);
             fs.dir_syncs += 1;
+        }
+        // The run that created it may have stopped before that.
+        if (std.mem.eql(u8, dir_path, found)) {
+            if (syncDirAt(std.posix.AT.FDCWD, parentOf(dir_path))) |_| {
+                fs.dir_syncs += 1;
+            } else |err| switch (err) {
+                // Another owner's directory, which this process did not make.
+                error.AccessDenied, error.PermissionDenied => {},
+                else => return err,
+            }
         }
 
         dir.deleteFile(std.Io.Threaded.global_single_threaded.io(), "hard_state.tmp") catch {};
