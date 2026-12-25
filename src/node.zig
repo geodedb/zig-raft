@@ -632,6 +632,20 @@ pub const RaftNode = struct {
         return mem.isVoter(cfg, id);
     }
 
+    /// Whether a node's request for a vote or its snapshot is processed
+    /// (SEC-0134). A node must also listen to servers its newest config does
+    /// not name (Raft §6): to those another config in its log or its snapshot
+    /// names, and to those the transport verified.
+    fn mayAsk(self: *RaftNode, sender: Sender) !bool {
+        if (sender.verified or mem.isVoter(self.membership_state.config(), sender.id)) return true;
+        for (self.configs.items.items) |item| {
+            const cfg = (try mem.MembershipState.deserializeConfig(self.allocator, item.data)).config;
+            defer self.freeConfig(cfg);
+            if (mem.isVoter(cfg, sender.id)) return true;
+        }
+        return false;
+    }
+
     /// Whether this node leads, or heard from a leader within the shortest
     /// election timeout. It then answers no request for a vote with a grant
     /// or a new term (Raft §6), so that a removed node cannot depose a leader.
@@ -708,11 +722,11 @@ pub const RaftNode = struct {
         if (self.configs_stale) try self.rebuildConfigs();
 
         switch (msg) {
-            .request_vote => |rv| try self.handleRequestVote(from, rv),
+            .request_vote => |rv| try self.handleRequestVote(sender, rv),
             .request_vote_response => |rvr| try self.handleRequestVoteResponse(from, rvr),
             .append_entries => |ae| try self.handleAppendEntries(from, ae),
             .append_entries_response => |aer| try self.handleAppendEntriesResponse(from, aer),
-            .install_snapshot => |is| try self.handleInstallSnapshot(from, is),
+            .install_snapshot => |is| try self.handleInstallSnapshot(sender, is),
             .install_snapshot_response => |isr| try self.handleInstallSnapshotResponse(from, isr),
         }
     }
@@ -1212,7 +1226,7 @@ pub const RaftNode = struct {
         observability.endRpcClientSpan(__obs_span, true, 0);
     }
 
-    fn handleRequestVote(self: *RaftNode, from: u64, msg: rpc.RequestVote) !void {
+    fn handleRequestVote(self: *RaftNode, sender: Sender, msg: rpc.RequestVote) !void {
         // One span per inbound RequestVote (server-side). The whole RPC
         // is the unit of work — sub-helpers (sendMsg, log lookups) are
         // not separately spanned. Telemetry is non-fatal: any failure
@@ -1220,16 +1234,18 @@ pub const RaftNode = struct {
         // The deferred `end(null)` always runs; the trailing
         // `endRpcServerSpan(true, 0)` annotates the success status. On
         // error returns the `errdefer` annotates the failure status.
-        var __obs_span = observability.startRpcServerSpan("RequestVote", from);
+        var __obs_span = observability.startRpcServerSpan("RequestVote", sender.id);
         defer __obs_span.end(null);
         errdefer observability.endRpcServerSpan(__obs_span, false, -1);
 
         // Reject messages from node ID 0 — invalid sender (SEC-0135).
         if (msg.candidate_id == 0) return;
 
-        // A node with a live leader neither grants a vote nor takes over the
-        // term.
-        if (self.hasLiveLeader()) {
+        // Neither a node with a live leader nor one that does not know the
+        // candidate (SEC-0134) grants a vote or takes over the term.
+        const live = self.hasLiveLeader();
+        if (live or !try self.mayAsk(sender)) {
+            if (!live) std.log.warn("raft: RequestVote from unknown node {d}, rejecting", .{msg.candidate_id});
             self.sendAfterPersist(msg.candidate_id, rpc.Message{ .request_vote_response = .{
                 .term = self.current_term,
                 .vote_granted = false,
@@ -1241,19 +1257,6 @@ pub const RaftNode = struct {
         // If msg.term > current_term and not a pre-vote, step down.
         if (msg.term > self.current_term and !msg.pre_vote) {
             self.becomeFollower(msg.term, null);
-        }
-
-        // Reject requests from non-member nodes for symmetry with
-        // response handlers (SEC-0134).
-        const cfg = self.membership_state.config();
-        if (!mem.isVoter(cfg, msg.candidate_id)) {
-            std.log.warn("raft: RequestVote from non-member {d}, rejecting", .{msg.candidate_id});
-            self.sendAfterPersist(msg.candidate_id, rpc.Message{ .request_vote_response = .{
-                .term = self.current_term,
-                .vote_granted = false,
-                .pre_vote = msg.pre_vote,
-            } });
-            return;
         }
 
         // Followers/candidates with a known leader also reject pre-votes
@@ -1578,23 +1581,26 @@ pub const RaftNode = struct {
         }
     }
 
-    fn handleInstallSnapshot(self: *RaftNode, from: u64, msg: rpc.InstallSnapshot) !void {
+    fn handleInstallSnapshot(self: *RaftNode, sender: Sender, msg: rpc.InstallSnapshot) !void {
         // One span per inbound InstallSnapshot chunk (server-side).
         // Snapshot transfer is chunked, so each `handleInstallSnapshot`
         // call is one chunk — we do NOT try to span the whole multi-RPC
         // transfer here (the receiver doesn't see the boundaries until
         // `done=true`). Per-chunk spans give the right granularity for
         // exporters to correlate via the same trace context.
-        var __obs_span = observability.startRpcServerSpan("InstallSnapshot", from);
+        var __obs_span = observability.startRpcServerSpan("InstallSnapshot", sender.id);
         defer __obs_span.end(null);
         errdefer observability.endRpcServerSpan(__obs_span, false, -1);
 
         // Reject messages from node ID 0 — invalid sender (SEC-0135).
         if (msg.leader_id == 0) return;
 
-        // Reject requests from non-member nodes (SEC-0134).
-        if (!try self.mayLead(msg.leader_id)) {
-            std.log.warn("raft: InstallSnapshot from non-member {d}, ignoring", .{msg.leader_id});
+        // Reject requests from unknown nodes (SEC-0134), but not from the
+        // leader this node follows: a new node, or one away for long, has no
+        // other way to a config that names it.
+        const followed = self.role == .follower and self.leader_id == msg.leader_id and msg.term == self.current_term;
+        if (!followed and !try self.mayAsk(sender)) {
+            std.log.warn("raft: InstallSnapshot from unknown node {d}, ignoring", .{msg.leader_id});
             return;
         }
 
