@@ -253,12 +253,13 @@ const Sim = struct {
 
     fn snapshot(self: *Sim, id: u64, faults: bool) !void {
         const n = &self.nodes[id];
-        // Only at a point the state machine is at.
-        if (n.sm.items.len == 0 or n.raft.log.applied != n.sm.items.len) return;
+        if (n.sm.items.len == 0) return;
+        // A snapshot installed since is not what the state machine is at.
+        const overtaken = n.raft.log.applied != n.sm.items.len;
         const data = try encode(n);
         defer alloc.free(data);
         if (faults and self.chance(10)) n.fs.crash_at = self.crashPoint();
-        const result: anyerror!void = if (self.chance(50)) n.raft.reportSnapshot(data) else blk: {
+        const result: anyerror!void = if (overtaken or self.chance(50)) n.raft.reportSnapshot(data) else blk: {
             var point = try n.raft.snapshotPoint();
             defer point.deinit();
             const s = n.fs.storage();
@@ -267,6 +268,7 @@ const Sim = struct {
             break :blk n.raft.commitSnapshot(&staged);
         };
         n.fs.crash_at = .none;
+        if (overtaken) return std.testing.expectError(error.SnapshotOutOfDate, result);
         result catch |err| switch (err) {
             // The node may go on after such an error, or not.
             error.SimulatedCrash, error.InputOutput => if (self.chance(50)) self.stop(id),

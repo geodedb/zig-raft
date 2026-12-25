@@ -171,7 +171,7 @@ test "SONNY-6592: AppendEntries trimmed to max_bytes_per_msg do not leak" {
     try electNode1(&node);
     try node.propose("alpha");
     try node.propose("bravo");
-    try node.propose("charlie");
+    try node.propose("delta");
     _ = try node.ready();
     try node.advance();
 

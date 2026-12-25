@@ -517,7 +517,8 @@ test "SONNY-8470: a range with a missing entry is an error" {
     var store: Store = undefined;
     try store.init();
     defer store.deinit();
-    try store.fs.appendEntriesImpl(&.{ entry(1, 1), entry(2, 1), entry(4, 1) });
+    try store.fs.appendEntriesImpl(&.{ entry(1, 1), entry(2, 1), entry(3, 1), entry(4, 1) });
+    _ = store.fs.index.orderedRemove(2);
     try testing.expectError(stg.StorageError.Unavailable, store.fs.entriesImpl(1, 5));
 }
 

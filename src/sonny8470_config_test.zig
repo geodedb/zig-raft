@@ -290,6 +290,95 @@ test "SONNY-8470: a node that ran out of memory over a config entry catches up o
     try testing.expect(stale > 0);
 }
 
+test "SONNY-8470: a snapshot taken before a config entry was noted still has it" {
+    const data = try mem.MembershipState.serializeConfig(alloc, joint);
+    defer alloc.free(data);
+    const msg: rpc.Message = .{ .append_entries = .{
+        .term = 1,
+        .leader_id = 1,
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .entries = &.{.{ .index = 1, .term = 1, .kind = .config, .data = data }},
+        .leader_commit = 1,
+    } };
+    for ([_]bool{ false, true }) |staged| {
+        var stale: usize = 0;
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var fa = testing.FailingAllocator.init(alloc, .{});
+            var ms = stg.InMemoryStorage.init(alloc);
+            defer ms.deinit();
+            var n = try RaftNode.init(fa.allocator(), .{ .id = 2, .peers = &.{ 1, 3 }, .pre_vote = false }, ms.storage());
+            defer n.deinit();
+            fa.fail_index = fa.alloc_index + fail_index;
+            n.step(1, msg) catch {};
+            const failed = fa.has_induced_failure;
+            fa.fail_index = std.math.maxInt(usize);
+            _ = try n.ready();
+            try n.advance();
+            if (n.log.applied == 1) {
+                if (!n.membership_state.is_joint) stale += 1;
+                if (staged) {
+                    var point = try n.snapshotPoint();
+                    defer point.deinit();
+                    var s = try ms.storage().stageSnapshot(alloc, .{ .metadata = point.metadata(), .data = "state" });
+                    defer ms.storage().releaseStagedSnapshot(&s);
+                    try n.commitSnapshot(&s);
+                } else try n.reportSnapshot("state");
+                try testing.expect(ms.snapshot_data.?.metadata.config.is_joint);
+                try n.tick(null);
+                try testing.expect(n.membership_state.is_joint);
+            }
+            if (!failed) break;
+        }
+        try testing.expect(stale > 0);
+    }
+}
+
+test "SONNY-8470: a config whose entry was dropped before its replacement was stored does not stay" {
+    const payload: rpc.Message = .{ .append_entries = .{
+        .term = 2,
+        .leader_id = 1,
+        .prev_log_index = 1,
+        .prev_log_term = 1,
+        .entries = &.{.{ .index = 2, .term = 2, .kind = .normal, .data = "payload" }},
+        .leader_commit = 1,
+    } };
+    const data = try mem.MembershipState.serializeConfig(alloc, joint);
+    defer alloc.free(data);
+    var dropped: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(alloc, .{});
+        var ms = stg.InMemoryStorage.init(alloc);
+        defer ms.deinit();
+        var n = try RaftNode.init(fa.allocator(), .{ .id = 2, .peers = &.{ 1, 3 }, .pre_vote = false }, ms.storage());
+        defer n.deinit();
+        try n.step(1, .{ .append_entries = .{
+            .term = 1,
+            .leader_id = 1,
+            .prev_log_index = 0,
+            .prev_log_term = 0,
+            .entries = &.{
+                .{ .index = 1, .term = 1, .kind = .normal, .data = "payload" },
+                .{ .index = 2, .term = 1, .kind = .config, .data = data },
+            },
+            .leader_commit = 1,
+        } });
+        // Leave no spare room in the log's list.
+        n.log.unstable_entries.shrinkAndFree(fa.allocator(), n.log.unstable_entries.items.len);
+        fa.fail_index = fa.alloc_index + fail_index;
+        n.step(1, payload) catch {};
+        const failed = fa.has_induced_failure;
+        fa.fail_index = std.math.maxInt(usize);
+        if (n.log.lastIndex() == 1) dropped += 1;
+        try n.tick(null);
+        try testing.expectEqual(try n.log.holds(2, 1), n.membership_state.is_joint);
+        if (!failed) break;
+    }
+    try testing.expect(dropped > 0);
+}
+
 // --- Whose requests a node processes ---------------------------------------
 
 const two: rpc.ClusterConfig = .{ .voters = &.{ 1, 2 }, .voters_outgoing = &.{}, .is_joint = false };
