@@ -272,11 +272,21 @@ pub const FileStorage = struct {
         self.hard_state = hs;
     }
 
-    pub fn appendEntriesImpl(self: *FileStorage, ents: []const rpc.Entry) !void {
-        if (ents.len == 0) return;
-
-        const first_new_index = ents[0].index;
+    pub fn appendEntriesImpl(self: *FileStorage, all: []const rpc.Entry) !void {
+        if (all.len == 0) return;
         try self.finishCommit();
+
+        // Entries already stored stay where they are: they may have been
+        // acknowledged, and taking them out to write them again would lose
+        // them in a crash between the two (SONNY-8470).
+        var stored: usize = 0;
+        while (stored < all.len) : (stored += 1) {
+            const pos = self.findIndexPos(all[stored].index) orelse break;
+            if (self.index.items[pos].term != all[stored].term) break;
+        }
+        const ents = all[stored..];
+        if (ents.len == 0) return self.truncateFrom(all[all.len - 1].index +| 1);
+        const first_new_index = ents[0].index;
 
         // Handle truncation: if appending entries that overlap with existing,
         // truncate the WAL and index from the conflict point.
