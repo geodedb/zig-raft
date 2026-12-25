@@ -125,6 +125,12 @@ fn install(index: u64, term: u64, data: []const u8) rpc.Message {
     } };
 }
 
+/// The leader has not been heard from for the shortest election timeout, so
+/// a vote depends on the logs again.
+fn leaderSilent(n: *RaftNode) void {
+    n.election_state.election_elapsed = n.election_state.election_tick;
+}
+
 fn drain(n: *RaftNode) !void {
     _ = try n.ready();
     try n.advance();
@@ -148,6 +154,7 @@ test "SONNY-8470: lastIndex and lastTerm follow a conflicting tail replaced by a
     try testing.expectEqual(@as(u64, 2), n.log.lastTerm());
 
     // A candidate whose log ends in term 1 lacks the committed entry 3.
+    leaderSilent(&n);
     try n.step(3, vote(3, 3, 5, 1));
     const rd = try n.ready();
     try testing.expectEqual(@as(usize, 1), rd.messages.len);
@@ -788,6 +795,7 @@ test "SONNY-8470: a snapshot the log already reaches keeps the entries after it"
             try testing.expectEqual(@as(u64, 10), n.log.applied);
             try testing.expectEqual(@as(u64, 15), try store.fs.lastIndexImpl());
             try testing.expectEqual(@as(usize, 0), try stagedFiles(&store));
+            leaderSilent(&n);
             try expectVote(&n, vote(2, 3, 10, 1), false);
         }
         // The same after a restart.

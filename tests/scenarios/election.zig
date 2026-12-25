@@ -170,13 +170,15 @@ test "scenario: leader_steps_down_on_stale_term" {
     const leader = net.nodes.get(leader_id).?;
     const leader_term = leader.current_term;
 
-    // Send a RequestVote with a much higher term directly to the leader.
-    try leader.step(99, raft.Message{ .request_vote = .{
+    // A follower answers from a much higher term. (A request for a vote does
+    // not depose a leader: Raft §6, SEC-0134.)
+    const follower_id = findFollower(&net) orelse return error.NoFollower;
+    try leader.step(follower_id, raft.Message{ .append_entries_response = .{
         .term = leader_term + 10,
-        .candidate_id = 99,
-        .last_log_index = 0,
-        .last_log_term = 0,
-        .pre_vote = false,
+        .success = false,
+        .match_index = 0,
+        .conflict_index = 0,
+        .conflict_term = 0,
     } });
 
     // The leader must have stepped down to follower.

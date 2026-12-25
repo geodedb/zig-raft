@@ -10,6 +10,8 @@ const stg = @import("storage.zig");
 const state = @import("state.zig");
 const mem = @import("membership.zig");
 const node_mod = @import("node.zig");
+const fstg = @import("file_storage.zig");
+const tc = @import("cluster_testing.zig");
 
 const RaftNode = node_mod.RaftNode;
 const alloc = std.testing.allocator;
@@ -286,4 +288,305 @@ test "SONNY-8470: a node that ran out of memory over a config entry catches up o
         if (!fa.has_induced_failure) break;
     }
     try testing.expect(stale > 0);
+}
+
+// --- Whose requests a node processes ---------------------------------------
+
+const two: rpc.ClusterConfig = .{ .voters = &.{ 1, 2 }, .voters_outgoing = &.{}, .is_joint = false };
+const two_joint: rpc.ClusterConfig = .{ .voters = &.{ 1, 2 }, .voters_outgoing = &old, .is_joint = true };
+
+const Request = enum { vote, pre_vote, append, install };
+
+/// A request from `id`, up to date with a log of three entries of term 1.
+fn request(kind: Request, id: u64, term: u64) rpc.Message {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("state", &digest, .{});
+    return switch (kind) {
+        .vote, .pre_vote => .{ .request_vote = .{
+            .term = term,
+            .candidate_id = id,
+            .last_log_index = 3,
+            .last_log_term = 1,
+            .pre_vote = kind == .pre_vote,
+        } },
+        .append => .{ .append_entries = .{
+            .term = term,
+            .leader_id = id,
+            .prev_log_index = 3,
+            .prev_log_term = 1,
+            .entries = &.{},
+            .leader_commit = 3,
+        } },
+        .install => .{ .install_snapshot = .{
+            .term = term,
+            .leader_id = id,
+            .last_included_index = 10,
+            .last_included_term = 1,
+            .offset = 0,
+            .data = "state",
+            .done = true,
+            .checksum = digest,
+            .config = two,
+        } },
+    };
+}
+
+/// Whether the node granted the vote or follows the sender; if not, nothing
+/// about it may have changed.
+fn processed(n: *RaftNode, sender: node_mod.Sender, kind: Request, term: u64) !bool {
+    const before = .{ n.current_term, n.voted_for, n.leader_id, n.role, n.log.lastIndex(), n.log.snapshot_index };
+    try n.stepFrom(sender, request(kind, sender.id, term));
+    var granted = false;
+    const rd = try n.ready();
+    for (rd.messages) |out| if (out.msg == .request_vote_response) {
+        granted = out.msg.request_vote_response.vote_granted;
+    };
+    try n.advance();
+    if (granted or (n.leader_id != before[2] and n.leader_id == sender.id)) {
+        if (kind == .install) try testing.expectEqual(@as(u64, 10), n.log.snapshot_index);
+        return true;
+    }
+    try testing.expectEqual(before, .{ n.current_term, n.voted_for, n.leader_id, n.role, n.log.lastIndex(), n.log.snapshot_index });
+    return false;
+}
+
+fn leaderSilent(n: *RaftNode) void {
+    n.election_state.election_elapsed = n.election_state.election_tick;
+}
+
+test "SONNY-8470: a node that hears from a leader, or leads, refuses votes and keeps its term" {
+    for ([_]Request{ .vote, .pre_vote }) |kind| {
+        var f: Fixture = undefined;
+        try f.init(2);
+        defer f.deinit();
+        try f.append(1, 0, 0, &.{ null, null, null }, 3);
+        try f.drain();
+        try testing.expect(!try processed(&f.n, .{ .id = 3 }, kind, 2));
+        for (1..f.n.election_state.election_tick) |_| f.n.election_state.tickElection();
+        try testing.expect(!try processed(&f.n, .{ .id = 3 }, kind, 2));
+        f.n.election_state.tickElection();
+        try testing.expect(try processed(&f.n, .{ .id = 3 }, kind, 2));
+    }
+    var f: Fixture = undefined;
+    try f.init(1);
+    defer f.deinit();
+    try testing.expect(try f.campaign(&.{2}));
+    try f.drain();
+    const term = f.n.current_term;
+    for ([_]Request{ .vote, .pre_vote }) |kind| try testing.expect(!try processed(&f.n, .{ .id = 3 }, kind, term + 5));
+    try testing.expectEqual(state.Role.leader, f.n.role);
+}
+
+test "SONNY-8470: a vote or snapshot of a node no config names needs a transport that verified it" {
+    for (std.enums.values(Request)) |kind| for ([_]bool{ false, true }) |compacted| for ([_]bool{ false, true }) |verified| {
+        var f: Fixture = undefined;
+        try f.init(2);
+        defer f.deinit();
+        // Node 3 leaves the cluster.
+        try f.append(1, 0, 0, &.{ null, two_joint, two }, 3);
+        try f.drain();
+        try f.expect(two);
+        if (compacted) try f.n.reportSnapshot("state at 3");
+        leaderSilent(&f.n);
+        // Until it is compacted a config before the newest one names node 3.
+        // AppendEntries of a valid term are always processed.
+        try testing.expectEqual(kind == .append or !compacted or verified, try processed(&f.n, .{ .id = 3, .verified = verified }, kind, 2));
+        // Never named.
+        leaderSilent(&f.n);
+        try testing.expectEqual(kind == .append or verified, try processed(&f.n, .{ .id = 9, .verified = verified }, kind, 3));
+        try testing.expect(!try processed(&f.n, .{ .id = 0, .verified = verified }, kind, 4));
+    };
+}
+
+test "SONNY-8470: a node takes a snapshot from the leader it follows in this term, named or not" {
+    var f: Fixture = undefined;
+    try f.init(2);
+    defer f.deinit();
+    try f.append(1, 0, 0, &.{ null, null, null }, 3);
+    try f.drain();
+    try testing.expect(try processed(&f.n, .{ .id = 9 }, .append, 2));
+    // Not from another node, nor in a term it has not led yet.
+    try testing.expect(!try processed(&f.n, .{ .id = 8 }, .install, 2));
+    try f.n.step(9, request(.install, 9, 3));
+    try testing.expectEqual(@as(u64, 2), f.n.current_term);
+    try testing.expectEqual(@as(u64, 0), f.n.log.snapshot_index);
+    try f.n.step(9, request(.install, 9, 2));
+    try f.drain();
+    try testing.expectEqual(@as(u64, 10), f.n.log.snapshot_index);
+}
+
+/// Nodes 1..3 with the given configs, connected by a router; node 3 on real
+/// files.
+const Trio = struct {
+    router: tc.Router,
+    cluster: tc.Cluster,
+    stores: [3]stg.InMemoryStorage,
+    tmp: testing.TmpDir,
+    path: []const u8,
+    files: fstg.FileStorage,
+    nodes: [4]RaftNode,
+
+    fn init(self: *Trio, cfgs: [3]node_mod.Config) !void {
+        self.router.init(alloc);
+        self.cluster = .{ .router = &self.router };
+        self.tmp = testing.tmpDir(.{});
+        self.path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/raft", .{self.tmp.sub_path});
+        self.files = try fstg.FileStorage.init(alloc, self.path);
+        for (cfgs, 1..) |cfg, id| {
+            if (id < 3) self.stores[id] = stg.InMemoryStorage.init(alloc);
+            var c = cfg;
+            c.id = id;
+            c.rng_seed = id;
+            self.nodes[id] = try RaftNode.init(alloc, c, if (id < 3) self.stores[id].storage() else self.files.storage());
+            self.nodes[id].setTransport(self.router.transport(id));
+            self.cluster.nodes[id] = &self.nodes[id];
+        }
+    }
+
+    fn deinit(self: *Trio) void {
+        for (1..4) |id| {
+            self.nodes[id].deinit();
+            if (id < 3) self.stores[id].deinit();
+        }
+        self.files.deinit();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+        self.cluster.deinit();
+        self.router.deinit();
+    }
+
+    fn tickAll(self: *Trio) !void {
+        for (1..4) |id| try self.cluster.tick(id);
+    }
+};
+
+test "SONNY-8470: a new node, or one with an old config, catches up from a leader it does not know" {
+    const state_at = "a state of several chunks. " ** 200;
+    // Knows nobody, or only nodes that are gone.
+    for ([_][]const u64{ &.{}, &.{ 7, 8 } }) |peers| for ([_]bool{ false, true }) |compacted| for ([_]bool{ false, true }) |staged| {
+        var t: Trio = undefined;
+        try t.init(.{
+            .{ .id = 1, .peers = &.{2}, .snapshot_chunk_size = 1024 },
+            .{ .id = 2, .peers = &.{1} },
+            .{ .id = 3, .peers = peers, .stage_received_snapshots = staged },
+        });
+        defer t.deinit();
+        try t.cluster.electOne();
+        try t.cluster.proposeMany(5);
+        if (compacted) for (t.nodes[1..3]) |*n| try n.reportSnapshot(state_at);
+
+        try t.nodes[1].proposeConfigChange(&.{ 1, 2, 3 });
+        try t.cluster.settle();
+        for (0..60) |_| try t.tickAll();
+        try t.nodes[1].propose("after");
+        for (0..5) |_| try t.tickAll();
+
+        const n = &t.nodes[3];
+        try testing.expectEqual(state.Role.leader, t.nodes[1].role);
+        try testing.expectEqual(@as(?u64, 1), n.leader_id);
+        try testing.expectEqual(t.nodes[1].log.lastIndex(), n.log.applied);
+        try testing.expectEqual(t.nodes[1].log.snapshot_index, n.log.snapshot_index);
+        try testing.expectEqual(@as(usize, 3), n.membership_state.voters.items.len);
+        try testing.expect(!n.membership_state.is_joint);
+        if (compacted) {
+            const got = (try t.files.storage().loadSnapshot()).?;
+            defer stg.freeSnapshot(alloc, got);
+            try testing.expectEqualStrings(state_at, got.data);
+        }
+    };
+}
+
+test "SONNY-8470: the others elect a leader after the first one stops, whatever their timeouts" {
+    for ([_][2]u32{ .{ 10, 10 }, .{ 10, 50 }, .{ 50, 10 } }) |ticks| for ([_]bool{ false, true }) |pre_vote| {
+        var t: Trio = undefined;
+        try t.init(.{
+            .{ .id = 1, .peers = &.{ 2, 3 }, .pre_vote = pre_vote },
+            .{ .id = 2, .peers = &.{ 1, 3 }, .pre_vote = pre_vote, .election_tick = ticks[0] },
+            .{ .id = 3, .peers = &.{ 1, 2 }, .pre_vote = pre_vote, .election_tick = ticks[1] },
+        });
+        defer t.deinit();
+        try t.cluster.electOne();
+        try t.cluster.proposeMany(3);
+        t.router.isolated[1] = true;
+        var i: u32 = 0;
+        while (t.nodes[2].role != .leader and t.nodes[3].role != .leader) : (i += 1) {
+            // Twice the longest timeout, after which both have campaigned.
+            try testing.expect(i < 4 * @max(ticks[0], ticks[1]));
+            for (2..4) |id| try t.cluster.tick(id);
+        }
+        // The old leader follows when it is back.
+        t.router.isolated[1] = false;
+        for (0..5) |_| try t.tickAll();
+        try testing.expectEqual(state.Role.follower, t.nodes[1].role);
+    };
+}
+
+test "SONNY-8470: a verified node outside the config has no vote" {
+    var f: Fixture = undefined;
+    try f.init(1);
+    defer f.deinit();
+    try testing.expect(!try f.campaign(&.{}));
+    const grant: rpc.Message = .{ .request_vote_response = .{ .term = f.n.current_term, .vote_granted = true, .pre_vote = false } };
+    for ([_]u64{ 4, 5, 6 }) |id| try f.n.stepFrom(.{ .id = id, .verified = true }, grant);
+    try testing.expectEqual(state.Role.candidate, f.n.role);
+    try f.n.stepFrom(.{ .id = 3, .verified = true }, grant);
+    try testing.expectEqual(state.Role.leader, f.n.role);
+}
+
+test "SONNY-8470: a removed node that missed its removal neither deposes the leader nor leads" {
+    for ([_]bool{ false, true }) |verified| for ([_]bool{ false, true }) |compacted| for ([_]bool{ false, true }) |pre_vote| {
+        var router: tc.Router = undefined;
+        router.init(alloc);
+        defer router.deinit();
+        var cluster: tc.Cluster = .{ .router = &router, .verified = verified };
+        defer cluster.deinit();
+        var stores: [4]stg.InMemoryStorage = undefined;
+        var nodes: [4]RaftNode = undefined;
+        for (1..4) |id| {
+            stores[id] = stg.InMemoryStorage.init(alloc);
+            nodes[id] = try RaftNode.init(alloc, .{
+                .id = id,
+                .peers = switch (id) {
+                    1 => &.{ 2, 3 },
+                    2 => &.{ 1, 3 },
+                    else => &.{ 1, 2 },
+                },
+                .pre_vote = pre_vote,
+                .rng_seed = id,
+            }, stores[id].storage());
+            nodes[id].setTransport(router.transport(id));
+            cluster.nodes[id] = &nodes[id];
+        }
+        defer for (1..4) |id| {
+            nodes[id].deinit();
+            stores[id].deinit();
+        };
+        try cluster.electOne();
+        router.isolated[3] = true;
+        try nodes[1].proposeConfigChange(&.{ 1, 2 });
+        try cluster.settle();
+        for (0..10) |_| try cluster.tick(1);
+        for (nodes[1..3]) |*n| {
+            try testing.expect(!n.membership_state.is_joint);
+            try testing.expectEqual(@as(usize, 2), n.membership_state.voters.items.len);
+            try testing.expectEqual(n.log.lastIndex(), n.log.applied);
+            if (compacted) try n.reportSnapshot("state");
+        }
+        try testing.expectEqual(@as(usize, 3), nodes[3].membership_state.voters.items.len);
+
+        router.isolated[3] = false;
+        const term = nodes[1].current_term;
+        for (0..200) |_| {
+            for (1..4) |id| try cluster.tick(id);
+            try testing.expectEqual(state.Role.leader, nodes[1].role);
+            try testing.expectEqual(term, nodes[1].current_term);
+            try testing.expect(nodes[3].role != .leader);
+        }
+        // Nor does it lead once the leader is gone.
+        router.isolated[1] = true;
+        for (0..200) |_| {
+            for (2..4) |id| try cluster.tick(id);
+            try testing.expect(nodes[3].role != .leader);
+        }
+    };
 }

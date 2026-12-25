@@ -131,6 +131,26 @@ fn copyMessage(allocator: std.mem.Allocator, msg: rpc.Message) !rpc.Message {
     }
 }
 
+/// Bytes this thread has read and written so far, to tell how much work a
+/// section under a node lock does without a clock; null where the system does
+/// not count them.
+pub fn bytesMoved() ?u64 {
+    var buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const text = std.Io.Dir.cwd().readFile(io, "/proc/thread-self/io", &buf) catch return null;
+    var sum: u64 = 0;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| for ([_][]const u8{ "rchar: ", "wchar: " }) |name| {
+        if (std.mem.startsWith(u8, line, name)) sum += std.fmt.parseInt(u64, line[name.len..], 10) catch return null;
+    };
+    return sum;
+}
+
+pub fn bytesSince(before: ?u64) u64 {
+    const now = bytesMoved() orelse return 0;
+    return now - (before orelse return 0);
+}
+
 pub const Cluster = struct {
     router: *Router,
     /// Indexed by node id (1..MAX_NODES); null while a node is down.
@@ -138,6 +158,8 @@ pub const Cluster = struct {
     /// Snapshot sends Ready handed over (`Config.stream_snapshots`), copied
     /// out before advance as a consumer must.
     sends: std.ArrayList(ready_mod.SnapshotSend) = .empty,
+    /// Whether the router vouches for the senders.
+    verified: bool = false,
 
     pub fn deinit(self: *Cluster) void {
         self.sends.deinit(self.router.allocator);
@@ -170,7 +192,7 @@ pub const Cluster = struct {
                 defer trans.InProcessTransport.freeMessage(self.router.allocator, env.msg);
                 if (self.router.dropped(env)) continue;
                 const target = self.nodes[env.to] orelse continue;
-                try target.step(env.from, env.msg);
+                try target.stepFrom(.{ .id = env.from, .verified = self.verified }, env.msg);
             }
         }
         return error.ClusterDidNotSettle;

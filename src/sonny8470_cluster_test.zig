@@ -49,6 +49,8 @@ const Options = struct {
     steps: u32 = 1500,
     staged: bool,
     config_changes: bool = false,
+    /// The transport vouches for the senders.
+    verified: bool = false,
     /// Leaders build their messages on a thread pool.
     pool: bool = false,
 };
@@ -208,7 +210,7 @@ const Sim = struct {
     }
 
     fn step(self: *Sim, id: u64, from: u64, msg: rpc.Message) !void {
-        try self.nodes[id].raft.step(from, msg);
+        try self.nodes[id].raft.stepFrom(.{ .id = from, .verified = self.opt.verified }, msg);
         try self.check(id);
     }
 
@@ -359,10 +361,7 @@ const Sim = struct {
         return error.DidNotConverge;
     }
 
-    /// The voters of the newest leader's config all applied everything. Not
-    /// those that need a snapshot from it and refuse it because their own
-    /// config does not name that leader (SEC-0134): they wait until another
-    /// node leads, and so does the cluster if it has no majority without them.
+    /// The voters of the newest leader's config all applied everything.
     fn converged(self: *Sim) bool {
         var leader: ?*RaftNode = null;
         for (1..self.opt.nodes + 1) |id| {
@@ -371,18 +370,17 @@ const Sim = struct {
         }
         const l = leader orelse return false;
         const cfg = l.membership_state.config();
-        if (!self.majorityFollows(l, cfg.voters)) return true;
-        if (cfg.is_joint and !self.majorityFollows(l, cfg.voters_outgoing)) return true;
         if (cfg.is_joint or l.log.committed != l.log.lastIndex()) return false;
         for (cfg.voters) |id| {
-            if (!self.refusesSnapshot(id, l) and self.nodes[id].sm.items.len != self.committed.items.len) return false;
+            if (self.nodes[id].sm.items.len != self.committed.items.len) return false;
         }
         return self.committed.items.len == l.log.committed;
     }
 
-    /// Nobody can be elected, but somebody could if voters did not refuse a
-    /// candidate their own config does not name (SEC-0134).
+    /// Nobody can be elected, but somebody could if voters did not refuse an
+    /// unverified candidate that no config they hold names (SEC-0134).
     fn votersRefuseUnknown(self: *Sim) !bool {
+        if (self.opt.verified) return false;
         var without_rule = false;
         for (1..self.opt.nodes + 1) |id| {
             const r = &self.nodes[id].raft;
@@ -399,7 +397,7 @@ const Sim = struct {
             var granted: usize = 0;
             for (voters) |id| {
                 const v = &self.nodes[id].raft;
-                if (rule and !mem.isVoter(v.membership_state.config(), candidate.id)) continue;
+                if (rule and self.refuses(id, candidate)) continue;
                 if (v.log.isUpToDate(candidate.log.lastIndex(), try candidate.log.term(candidate.log.lastIndex()))) granted += 1;
             }
             if (voters.len > 0 and granted <= voters.len / 2) return false;
@@ -407,17 +405,16 @@ const Sim = struct {
         return true;
     }
 
-    fn refusesSnapshot(self: *Sim, id: u64, leader: *RaftNode) bool {
-        const r = &self.nodes[id].raft;
-        return r.log.lastIndex() < leader.log.snapshot_index and !mem.isVoter(r.membership_state.config(), leader.id);
-    }
-
-    fn majorityFollows(self: *Sim, leader: *RaftNode, voters: []const u64) bool {
-        var count: usize = 0;
-        for (voters) |id| {
-            if (!self.refusesSnapshot(id, leader)) count += 1;
+    /// Whether node `id` refuses its vote to `sender`, whom it does not know.
+    fn refuses(self: *Sim, id: u64, sender: *RaftNode) bool {
+        if (self.opt.verified or id == sender.id) return false;
+        for (self.nodes[id].raft.configs.items.items) |item| {
+            const cfg = (mem.MembershipState.deserializeConfig(alloc, item.data) catch return false).config;
+            defer alloc.free(cfg.voters);
+            defer alloc.free(cfg.voters_outgoing);
+            if (mem.isVoter(cfg, sender.id)) return false;
         }
-        return count > voters.len / 2;
+        return true;
     }
 };
 
@@ -489,6 +486,10 @@ test "SONNY-8470: random schedules lose no committed entry (snapshots received i
     try runSeeds(.{ .staged = true });
 }
 
-test "SONNY-8470: random schedules with config changes lose no committed entry" {
+test "SONNY-8470: random schedules with config changes lose no committed entry (senders verified)" {
+    try runSeeds(.{ .staged = true, .nodes = 6, .steps = 3000, .config_changes = true, .verified = true });
+}
+
+test "SONNY-8470: random schedules with config changes lose no committed entry (senders not verified)" {
     try runSeeds(.{ .staged = true, .nodes = 6, .steps = 3000, .config_changes = true });
 }
