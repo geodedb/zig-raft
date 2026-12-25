@@ -709,3 +709,156 @@ test "SONNY-8470: a heartbeat round with a full pool still sends every peer its 
         try testing.expectEqual(@as(usize, 1), msgs[0].append_entries.entries.len);
     }
 }
+
+// --- A snapshot and the log after it ----------------------------------------
+
+/// Entries first..last of `term`.
+fn run(buf: []rpc.Entry, first: u64, last: u64, term: u64) []const rpc.Entry {
+    const n: usize = @intCast(last - first + 1);
+    for (buf[0..n], 0..) |*e, i| e.* = entry(first + i, term);
+    return buf[0..n];
+}
+
+/// The highest index this Ready acknowledges to an appending leader.
+fn ackedThrough(messages: anytype) u64 {
+    var high: u64 = 0;
+    for (messages) |out| switch (out.msg) {
+        .append_entries_response => |r| if (r.success) {
+            high = @max(high, r.match_index);
+        },
+        else => {},
+    };
+    return high;
+}
+
+fn stagedFiles(store: *Store) !usize {
+    var dir = try store.tmp.dir.openDir(io(), "raft", .{ .iterate = true });
+    defer dir.close(io());
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io())) |e| {
+        if (std.mem.startsWith(u8, e.name, "snapshot.stage.")) n += 1;
+    }
+    return n;
+}
+
+fn expectVote(n: *RaftNode, msg: rpc.Message, granted: bool) !void {
+    try n.step(msg.request_vote.candidate_id, msg);
+    const rd = try n.ready();
+    var seen = false;
+    for (rd.messages) |out| switch (out.msg) {
+        .request_vote_response => |r| {
+            seen = true;
+            try testing.expectEqual(granted, r.vote_granted);
+        },
+        else => {},
+    };
+    try testing.expect(seen);
+    try n.advance();
+}
+
+test "SONNY-8470: a snapshot the log already reaches keeps the entries after it" {
+    var buf: [16]rpc.Entry = undefined;
+    for ([_]bool{ false, true }) |staged| for ([_]bool{ false, true }) |one_ready| for ([_]u64{ 4, 10 }) |commit| {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        try store.fs.appendEntriesImpl(run(&buf, 1, 4, 1));
+        {
+            var n = try follower(alloc, &store, staged);
+            defer n.deinit();
+            try n.step(1, ae(1, 4, 1, run(&buf, 5, 15, 1), commit));
+            if (!one_ready) try drain(&n);
+            try n.step(1, install(10, 1, "state at 10"));
+
+            const rd = try n.ready();
+            try testing.expect(rd.snapshot == null);
+            var installed: ?u64 = null;
+            for (rd.messages) |out| if (out.msg == .install_snapshot_response) {
+                try testing.expect(out.msg.install_snapshot_response.success);
+                installed = out.msg.install_snapshot_response.last_index;
+            };
+            try testing.expectEqual(@as(?u64, 10), installed);
+            const acked = ackedThrough(rd.messages);
+            try testing.expectEqual(@as(u64, if (one_ready) 15 else 0), acked);
+            try n.advance();
+
+            try testing.expectEqual(@as(u64, 15), n.log.lastIndex());
+            try testing.expectEqual(@as(u64, 10), n.log.committed);
+            try testing.expectEqual(@as(u64, 10), n.log.applied);
+            try testing.expectEqual(@as(u64, 15), try store.fs.lastIndexImpl());
+            try testing.expectEqual(@as(usize, 0), try stagedFiles(&store));
+            try expectVote(&n, vote(2, 3, 10, 1), false);
+        }
+        // The same after a restart.
+        try store.reopen();
+        var n = try follower(alloc, &store, staged);
+        defer n.deinit();
+        try testing.expectEqual(@as(u64, 15), n.log.lastIndex());
+        try expectVote(&n, vote(3, 3, 10, 1), false);
+        try expectVote(&n, vote(4, 3, 15, 1), true);
+    };
+}
+
+test "SONNY-8470: a snapshot the log reaches while its chunks arrive leaves no staged file" {
+    var buf: [16]rpc.Entry = undefined;
+    var store: Store = undefined;
+    try store.init();
+    defer store.deinit();
+    var n = try follower(alloc, &store, true);
+    defer n.deinit();
+    var first = install(10, 1, "state at 10");
+    first.install_snapshot.data = "state";
+    first.install_snapshot.done = false;
+    try n.step(1, first);
+    try testing.expectEqual(@as(usize, 1), try stagedFiles(&store));
+    try n.step(1, ae(1, 0, 0, run(&buf, 1, 15, 1), 4));
+    try drain(&n);
+    var last = install(10, 1, "state at 10");
+    last.install_snapshot.data = " at 10";
+    last.install_snapshot.offset = 5;
+    try n.step(1, last);
+    try drain(&n);
+    try testing.expectEqual(@as(u64, 15), n.log.lastIndex());
+    try testing.expectEqual(@as(u64, 10), n.log.committed);
+    try testing.expectEqual(@as(usize, 0), try stagedFiles(&store));
+}
+
+test "SONNY-8470: a snapshot that replaces the log takes the queued acknowledgements past it along" {
+    var buf: [16]rpc.Entry = undefined;
+    for ([_]bool{ false, true }) |staged| {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        var n = try follower(alloc, &store, staged);
+        defer n.deinit();
+        try n.step(1, ae(1, 0, 0, run(&buf, 1, 15, 1), 4));
+        // Term 2's leader holds another entry 10.
+        try n.step(1, install(10, 2, "state at 10"));
+        const rd = try n.ready();
+        try testing.expect(ackedThrough(rd.messages) <= 10);
+        try n.advance();
+        try testing.expectEqual(@as(u64, 10), n.log.lastIndex());
+        try testing.expectEqual(@as(u64, 10), try store.fs.lastIndexImpl());
+    }
+}
+
+test "SONNY-8470: entries a snapshot replaces before they are written are not acknowledged" {
+    var buf: [16]rpc.Entry = undefined;
+    for ([_]bool{ false, true }) |staged| {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        var n = try follower(alloc, &store, staged);
+        defer n.deinit();
+        try n.step(1, ae(1, 0, 0, run(&buf, 1, 5, 1), 0));
+        const rd = try n.ready();
+        try n.step(1, install(20, 1, "state at 20"));
+        try n.advancePersist();
+        // What may be sent now must be on disk now.
+        try testing.expect(ackedThrough(rd.messages) <= try store.fs.lastIndexImpl());
+        try n.advanceApply();
+        try drain(&n);
+        try testing.expectEqual(@as(u64, 20), try store.fs.lastIndexImpl());
+    }
+}
