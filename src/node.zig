@@ -495,8 +495,8 @@ pub const RaftNode = struct {
             self.current_term,
             cfg_index,
         );
-        // Free serialized config data if log.append fails (SEC-0047).
-        errdefer if (entry.data.len > 0) self.allocator.free(entry.data);
+        // The log keeps its own copy (SEC-0047, SONNY-8470).
+        defer if (entry.data.len > 0) self.allocator.free(entry.data);
         // Roll back prepared voter list if log.append fails (SEC-0138).
         errdefer self.membership_state.rollbackProposeChange();
 
@@ -595,8 +595,8 @@ pub const RaftNode = struct {
                     finalize_index,
                 );
                 if (final_entry) |entry| {
-                    // Free serialized config data if log.append fails (SEC-0048).
-                    errdefer if (entry.data.len > 0) self.allocator.free(entry.data);
+                    // The log keeps its own copy (SEC-0048, SONNY-8470).
+                    defer if (entry.data.len > 0) self.allocator.free(entry.data);
                     try self.log.append(&.{entry});
                     // Mutate membership state only AFTER log.append succeeds,
                     // preventing Raft §6 safety violation on OOM (SEC-0139).
