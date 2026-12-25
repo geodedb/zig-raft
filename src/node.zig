@@ -463,6 +463,10 @@ pub const RaftNode = struct {
     pub fn proposeConfigChange(self: *RaftNode, new_peers: []const u64) !void {
         if (self.role != .leader) return error.NotLeader;
 
+        // More voters than `applyConfig` accepts would commit an entry no
+        // node can apply (SONNY-8470).
+        if (new_peers.len == 0 or new_peers.len > mem.MAX_VOTERS_PER_SET) return error.InvalidData;
+
         // Validate new_peers: reject zero IDs and duplicates (SEC-0058).
         for (new_peers, 0..) |peer, i| {
             if (peer == 0) return error.InvalidData;
