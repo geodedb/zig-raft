@@ -9,7 +9,7 @@ default:
 include:
   - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
     inputs:
-      image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
+      image: registry.devnw.com/platform/ci-catalog/signing@sha256:5a0097d01491c6481908c15e9a9480dda9be306fc844ab7abccc2c8cb270ee71
   - project: platform/ci-catalog
     file: /workflow.yml
     ref: v1.64.2
