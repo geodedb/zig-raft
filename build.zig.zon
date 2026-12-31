@@ -1,6 +1,6 @@
 .{
     .name = .raft,
-    .version = "0.2.9",
+    .version = "0.2.10",
     .fingerprint = 0xcda86f18be72a23e,
     .minimum_zig_version = "0.15.1",
     .dependencies = .{
@@ -9,8 +9,8 @@
             .hash = "thread_pool-0.2.12-11B1BhuZegCe49NH3tHneX-Q3yo4aXD4jaUJi5c654Jt",
         },
         .wal = .{
-            .url = "git+https://gitlab.devnw.com/zig/wal.git?ref=v0.1.29#a32a1b0499487b100626757362a0d5bbadfea0fb",
-            .hash = "wal-0.1.29-EqPqpqU_CADg34oM95LZCZoofx-a4BG9gKmF-C2P0Wo9",
+            .url = "git+https://gitlab.devnw.com/zig/wal.git?ref=v0.1.31#4c91a0a111552a82918d5fb7c9e803a126a17a76",
+            .hash = "wal-0.1.31-EqPqplhoCAC_XdHdg-pjxBJhBigY0mHRLBy3AGbC9VTG",
         },
         // Gated otel dependency — only fetched when `-Dwith_otel=true`
         // because `b.lazyDependency("otel", ...)` is called only inside

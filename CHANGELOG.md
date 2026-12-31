@@ -34,6 +34,13 @@ Make no membership change until every node of the cluster runs this version: old
 - Memory ownership, index checks and durability on error paths of the storage, the log and snapshots (SONNY-8470).
 - Consistency of log and snapshot: a follower keeps the entries after a snapshot its log already reaches, stored entries that did not change are not rewritten, and the log follows a snapshot whose save reported an error (SONNY-8470).
 - Catching up: a follower whose log starts after the entries it is sent answers with its commit index, and a pre-vote from a node with a lower term counts (SONNY-8470).
+## [0.2.10] - 2026-12-30
+
+### Changed
+
+- Use WAL v0.1.31 for bounded reads during checkpoint compaction.
+  This keeps the Geode storage modules on one revision (SONNY-738).
+  [Review the release changes](https://gitlab.devnw.com/zig/raft/-/merge_requests/4).
 
 ## [0.2.9] - 2026-12-21
 
@@ -354,5 +361,6 @@ Make no membership change until every node of the cluster runs this version: old
 - Basic functionality
 - Documentation and examples
 
-[Unreleased]: https://gitlab.com/devnw/zig/raft/-/compare/v0.1.0...HEAD
+[Unreleased]: https://gitlab.devnw.com/zig/raft/-/compare/v0.2.10...HEAD
+[0.2.10]: https://gitlab.devnw.com/zig/raft/-/compare/v0.2.9...v0.2.10
 [0.1.0]: https://gitlab.com/devnw/zig/raft/-/releases/v0.1.0
